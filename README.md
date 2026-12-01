@@ -102,7 +102,7 @@ audio/    acoustic feature extraction and baseline
 stt/      speech-to-text with word-level timestamps
 video/    facial expression analysis (OpenCV), optional
 ai/       fusion, root-cause analysis, follow-up generation
-app/      user interface
+app/      user interface (Next.js)
 sample/   links to test recordings (large files live in shared Drive, not Git)
 ```
 
@@ -115,6 +115,11 @@ git clone https://github.com/Ee0422/unpause.git
 cd unpause
 pip install -r requirements.txt
 cp .env.example .env    # add your API keys here; never commit .env
+
+# Frontend (Next.js)
+cd app
+npm install
+npm run dev
 ```
 
 ## Team workflow
@@ -136,4 +141,4 @@ Detection runs locally. Raw audio and video are not sent to the LLM, only short 
 
 ## License
 
-[MIT](LICENSE)
+[PolyForm Noncommercial 1.0.0](LICENSE) — non-commercial use only.

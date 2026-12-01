@@ -221,3 +221,25 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+
+# Next.js / frontend
+node_modules/
+app/.next/
+app/out/
+.env*.local
+
+# Runtime outputs and private/large files (never commit to public repo)
+outputs/
+private/
+*.pdf
+*.wav
+*.mp3
+*.m4a
+*.flac
+*.ogg
+*.mp4
+*.mov
+*.mkv
+*.avi
+*.webm
