@@ -1145,7 +1145,7 @@ main {
 
 /* ---------- practice room ---------- */
 
-/* ---------- practice room v2: borderless 50/35/15 ---------- */
+/* ---------- practice room v3: half split — left 35/15 camera+script, right question ---------- */
 
 .room-v2 {
   --room-h: calc(100svh - 68px);
@@ -1157,13 +1157,13 @@ main {
   overflow: hidden;
 }
 
-/* camera + script column: 35% */
+/* left half of the screen: camera (35% of screen height) + script (15%) */
 .room-cam-col {
-  width: 35%;
+  width: 50%;
   flex: none;
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 16px;
   min-width: 0;
 }
 
@@ -1175,19 +1175,21 @@ main {
   border: none;
 }
 
-/* live script: 15% of screen height, no border */
+/* live script: framed window, 15% of screen height */
 .room-script-plain {
   flex: none;
   height: 15svh;
   min-height: 96px;
   margin-top: 0;
-  background: transparent;
-  border: none;
-  border-radius: 0;
-  padding: 0 4px;
+  background: var(--paper-3);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--r-card);
+  padding: 14px 20px;
+  box-shadow: 0 14px 30px -18px rgba(20, 22, 26, 0.25);
+  overflow: hidden;
 }
 
-/* question column: 50% */
+/* question column: right half of the screen */
 .room-main-col {
   width: 50%;
   flex: none;
@@ -1435,8 +1437,32 @@ main {
   transform: scaleX(-1);
 }
 
+.room-script-titlebar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.room-script-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--hairline-strong);
+}
+
+.room-script-title {
+  margin-left: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
 .room-script-body {
-  height: 100%;
+  flex: 1;
+  min-height: 0;
   overflow: hidden;
   display: flex;
   flex-direction: column;

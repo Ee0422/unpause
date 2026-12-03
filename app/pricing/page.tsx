@@ -6,8 +6,9 @@ const includes = [
   "A warm-up before every session to set your baseline",
   "Audio detection for pauses, fading volume, rushing and filler words",
   "Optional video module: your face as a mirror, on your device",
-  "A private record of every answer, visible only to you",
-  "Session summaries with your timing on every answer",
+  "A private record of every answer and its timing, visible only to you",
+  "A session summary you can review after every run",
+  "Retry any answer, at your own pace, as many times as you want",
   "Free in full for non-commercial use, forever during the hackathon",
 ];
 

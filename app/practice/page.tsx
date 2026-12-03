@@ -151,6 +151,12 @@ export default function PracticeRoom() {
           <span className="room-camera-inner">Camera</span>
         </div>
         <div className="room-script room-script-plain">
+          <div className="room-script-titlebar">
+            <span className="room-script-dot" />
+            <span className="room-script-dot" />
+            <span className="room-script-dot" />
+            <span className="room-script-title">Live script</span>
+          </div>
           <div className="room-script-body">
             {activeScript.map((l, i, arr) => (
               <p key={i} className={`rs-line${i === arr.length - 1 ? " current" : ""}`}>
