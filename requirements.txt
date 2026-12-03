@@ -1,0 +1,8 @@
+# Shared base dependencies
+python-dotenv>=1.0.0
+
+# Add module-specific packages below as each module is implemented:
+# audio/: numpy, librosa, webrtcvad
+# stt/: faster-whisper (or chosen STT SDK)
+# video/: opencv-python, mediapipe
+# ai/: openai (or chosen LLM SDK)
