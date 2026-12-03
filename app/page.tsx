@@ -1,69 +1,437 @@
-import Image from "next/image";
-import styles from "./page.module.css";
+"use client";
+
+import Link from "next/link";
+import { useEffect, useRef, useState } from "react";
+import { CountUp } from "@/lib/reveal";
+import { Card, CtaBand, FaqItem, SectionHead } from "@/components/ui";
+
+const heroWords = [
+  { text: "Turn", serif: false },
+  { text: "every", serif: false },
+  { text: "pause", serif: false },
+  { text: "into", serif: false },
+  { text: "progress.", serif: true },
+];
+
+const stages = [
+  {
+    num: "01",
+    name: "detect",
+    title: "Signals, measured against you.",
+    body: "Long pauses, a fading voice, sudden rushing, filler words. All measured against your own baseline, on your device.",
+    verdict: "missing fact · 0:14",
+    lines: [
+      { text: "so we had this big launch and, um, it was a really busy", time: "0:02", flag: false },
+      { text: "time for the team, and", time: "0:09", flag: false },
+      { text: "so yeah, that's basically what I did there", time: "0:14", flag: true },
+    ],
+  },
+  {
+    num: "02",
+    name: "analyse",
+    title: "A cause, not a dashboard.",
+    body: "When a signal matters, it is named in plain words. One cause, not a wall of numbers.",
+    verdict: "broken transition · 0:26",
+    lines: [
+      { text: "the rollout went fine in the first two weeks", time: "0:17", flag: false },
+      { text: "and then, and then in march we", time: "0:22", flag: true },
+      { text: "we also did hiring, that was separate", time: "0:26", flag: false },
+    ],
+  },
+  {
+    num: "03",
+    name: "feedback",
+    title: "One line, then a retry.",
+    body: "A second later, one sentence and one move. Then the same question comes back for a retry, at your own pace.",
+    verdict: "nerves · 0:48",
+    lines: [
+      { text: "I think the main thing was, I think it was mostly", time: "0:31", flag: true },
+      { text: "the latency dropped by about forty percent", time: "0:38", flag: false },
+      { text: "so yeah, I think that went pretty well overall", time: "0:48", flag: false },
+    ],
+  },
+];
+
+const mockCards = [
+  {
+    num: "01",
+    title: "Your baseline, not an average",
+    children:
+      "Your normal pause is your normal pause. Signals are measured against how you actually speak, never a population average.",
+  },
+  {
+    num: "02",
+    title: "No single signal decides",
+    children:
+      "A long pause on its own proves nothing. A diagnosis only lands when the evidence stacks up, and it says so when it doesn't.",
+  },
+  {
+    num: "03",
+    title: "Two speeds, no interruption",
+    children:
+      "Unpause never talks over your answer. Feedback waits for the moment it can help: during the retry, not mid-sentence.",
+  },
+];
+
+const videoCards = [
+  {
+    num: "01",
+    title: "The camera is optional",
+    children: "Audio-only practice is the default. The video module is there when you want it, never required.",
+  },
+  {
+    num: "02",
+    title: "It notices your face, privately",
+    children: "Expressions are read on your device to catch the moment confidence drops. No frame is ever stored or sent.",
+  },
+  {
+    num: "03",
+    title: "It is a mirror",
+    children: "What the camera sees is shown back to you, and only to you. There is no score attached to a face.",
+  },
+];
+
+const faqs = [
+  {
+    q: "Is this another mock-interview tool?",
+    a: "No. A mock exam tests you before it teaches you. Unpause listens while you answer, names one cause when you stumble, and hands the same question back. It trains the moment, not the score.",
+  },
+  {
+    q: "Does my audio leave my device?",
+    a: "No. Detection runs entirely on your device. Raw audio never leaves it. The model only ever sees a short text snippet and a few numbers.",
+  },
+  {
+    q: "Will it judge my accent?",
+    a: "Never. Your accent, your pace, your pauses and your fillers are on the amnesty list. None of them are scored, flagged or counted against you.",
+  },
+  {
+    q: "What is a diagnosis, exactly?",
+    a: "One plain-words claim, such as 'you described the work but never said what changed because of it'. Every diagnosis is a testable claim you can disagree with, and it says 'it doesn't know' when the evidence is thin.",
+  },
+  {
+    q: "Why is the camera optional?",
+    a: "Because the camera is a mirror, not an examiner. It is there so you can see yourself as you actually looked. Nothing from it is scored, stored or sent.",
+  },
+  {
+    q: "How long do I get for an answer?",
+    a: "As long as you need. There is no fixed duration: Unpause records how long you actually speak on each answer and shows it back to you in the session summary.",
+  },
+  {
+    q: "How much does it cost?",
+    a: "Nothing. Unpause is free in full for non-commercial use. It was built for the YTL AI Lab Hackathon and there is nothing to buy.",
+  },
+  {
+    q: "Can anyone else see my answers?",
+    a: "No. Your practice room is yours. Answers, transcripts and diagnoses are visible only to you.",
+  },
+  {
+    q: "Can it be used to screen candidates?",
+    a: "It cannot and is not built for it. Unpause is a self-practice tool for candidates, not for screening or evaluating other people.",
+  },
+];
+
+function KineticHero() {
+  const [inClass, setInClass] = useState(false);
+  useEffect(() => {
+    const t = setTimeout(() => setInClass(true), 80);
+    return () => clearTimeout(t);
+  }, []);
+  return (
+    <h1 className={`kinetic${inClass ? " in" : ""}`}>
+      {heroWords.map((w, i) => (
+        <span key={i}>
+          <span className="kinetic-word" style={{ ["--wd" as string]: `${i * 55}ms` }}>
+            <span style={w.serif ? { fontFamily: "var(--font-serif), Georgia, serif", fontStyle: "italic", fontWeight: 400, color: "var(--clay)" } : undefined}>
+              {w.text}
+            </span>
+          </span>
+          {i < heroWords.length - 1 ? " " : ""}
+        </span>
+      ))}
+    </h1>
+  );
+}
+
+function ScrollSection() {
+  const sectionRef = useRef<HTMLDivElement>(null);
+  const [stage, setStage] = useState(0);
+  const [flood, setFlood] = useState(0);
+
+  useEffect(() => {
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+
+    const onScroll = () => {
+      const el = sectionRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const vh = window.innerHeight;
+      // sticky viewport occupies [rect.top, rect.top + vh]; section height is 3vh extra
+      const total = rect.height - vh;
+      const passed = Math.min(Math.max(-rect.top, 0), total);
+      const idx = total > 0 ? Math.round((passed / total) * 2) : 0;
+      setStage((prev) => {
+        if (prev !== idx) setFlood((f) => f + 1);
+        return idx;
+      });
+    };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    onScroll();
+    return () => window.removeEventListener("scroll", onScroll);
+  }, []);
+
+  const s = stages[stage];
+  const floodColors = ["clay", "teal", "clay"];
+
+  return (
+    <section className="scroll-section" ref={sectionRef} style={{ height: "calc(300svh)" }}>
+      <div className="scroll-sticky">
+        <div className="container">
+          <div className="section-head">
+            <span className="eyebrow">The loop</span>
+            <h2>
+              One spoken answer,{" "}
+              <em>read three ways.</em>
+            </h2>
+          </div>
+          <div className="scroll-grid">
+            <div className="stage-list">
+              {stages.map((st, i) => (
+                <div key={st.num} className={`stage${i === stage ? " active" : ""}`}>
+                  <span className="stage-eyebrow-num">
+                    {st.num} · {st.name}
+                  </span>
+                  <h3>{st.title}</h3>
+                  <p>{st.body}</p>
+                </div>
+              ))}
+            </div>
+            <div className="live-script" aria-live="polite">
+              <div className="live-script-flood" aria-hidden="true">
+                {flood > 0 && (
+                  <span key={flood} className={`flood-circle ${floodColors[stage]} animate`} />
+                )}
+              </div>
+              {s.lines.map((l, i) => (
+                <div key={`${stage}-${i}`} className={`ls-line${l.flag ? " flagged" : ""}`}>
+                  <span className="ls-text">{l.text}</span>
+                  <span className="ls-time">{l.time}</span>
+                </div>
+              ))}
+              <div className="ls-verdict">
+                <span className="ls-verdict-label">What broke</span>
+                <span key={s.verdict} className="ls-verdict-tag swap">
+                  {s.verdict}
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
 
 export default function Home() {
   return (
-    <div className={styles.page}>
-      <main className={styles.main}>
-        <Image
-          className={styles.logo}
-          src="/next.svg"
-          alt="Next.js logo"
-          width={100}
-          height={20}
-          priority
-        />
-        <div className={styles.intro}>
-          <h1>
-            To get started, edit the{" "}
-            <code className={styles.code}>page.tsx</code> file.
-          </h1>
-          <p>
-            Looking for a starting point or more instructions? Head over to{" "}
-            <a
-              href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              Templates
-            </a>{" "}
-            or the{" "}
-            <a
-              href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              Learning
-            </a>{" "}
-            center.
+    <>
+      {/* Hero */}
+      <section className="hero">
+        <div className="container-narrow hero-inner">
+          <span className="eyebrow">Real-time practice · YTL AI Lab Hackathon</span>
+          <KineticHero />
+          <p className="lede">
+            Unpause is a real-time training coach for high-pressure Q&A: job interviews, thesis
+            defences, pitch Q&A. While you speak it hears what a transcript loses — long pauses, a
+            voice that fades, sudden rushing, filler words, optionally your face — then names why
+            you stumbled and how to fix it, on the spot.
+          </p>
+          <div className="hero-buttons">
+            <Link href="/signup" className="btn btn-solid">
+              Start practising — free
+            </Link>
+            <Link href="/how-it-works" className="btn btn-ghost">
+              See the loop
+            </Link>
+          </div>
+          <p className="small-print hero-fineprint">
+            No card. Detection runs on your device; raw audio never leaves it.
           </p>
         </div>
-        <div className={styles.ctas}>
-          <a
-            className={styles.primary}
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <Image
-              className={styles.logo}
-              src="/vercel.svg"
-              alt="Vercel logomark"
-              width={16}
-              height={14}
-            />
-            Deploy Now
-          </a>
-          <a
-            className={styles.secondary}
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Documentation
-          </a>
+      </section>
+
+      {/* Product panel */}
+      <section className="band" style={{ borderTop: 0, paddingTop: 0 }}>
+        <div className="container">
+          <div className="product-panel" data-reveal>
+            <div className="product-window">
+              <div className="pw-titlebar">
+                <span className="pw-dot" />
+                <span className="pw-dot" />
+                <span className="pw-dot" />
+                <span style={{ marginLeft: 10 }}>The diagnosis</span>
+              </div>
+              <div className="pw-body">
+                <span className="pw-tag">A story that didn't land</span>
+                <p className="serif-quote pw-quote">
+                  so we had this big launch and, um, it was a really busy time for the team, and
+                </p>
+                <p className="pw-line">
+                  You described the work. You never said what changed because of it.
+                </p>
+                <div className="pw-move">
+                  <strong style={{ color: "var(--ink)" }}>One move:</strong> end the story with one
+                  number or one outcome. What was different after the launch?
+                </div>
+                <p className="small-print">
+                  long pause 1.8s · voice dropped to 71% · your normal pause is 0.5s
+                </p>
+              </div>
+            </div>
+          </div>
         </div>
-      </main>
-    </div>
+      </section>
+
+      {/* Proof strip */}
+      <section className="band band-alt">
+        <div className="container">
+          <div className="proof-strip">
+            <div data-reveal>
+              <div className="proof-num">
+                <CountUp to={20} suffix="s" />
+              </div>
+              <p className="proof-label">rewound, then answered again</p>
+            </div>
+            <div data-reveal style={{ ["--d" as string]: "60ms" }}>
+              <div className="proof-num">
+                <CountUp to={2} suffix="s" />
+              </div>
+              <p className="proof-label">until the diagnosis lands</p>
+            </div>
+            <div data-reveal style={{ ["--d" as string]: "120ms" }}>
+              <div className="proof-num">
+                <CountUp to={0} />
+              </div>
+              <p className="proof-label">raw recordings sent to the model</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Scroll stages */}
+      <ScrollSection />
+
+      {/* Mock exam band */}
+      <section className="band">
+        <div className="container">
+          <SectionHead
+            eyebrow="Why practice feels different here"
+            title={
+              <>
+                A mock exam is <em>not training.</em>
+              </>
+            }
+            lede="A mock interview scores you after the fact. Unpause works the moment the answer breaks, while you still have the question in front of you."
+          />
+          <div className="card-grid">
+            {mockCards.map((c) => (
+              <Card key={c.num} num={c.num} title={c.title}>
+                {c.children}
+              </Card>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      {/* Amnesty band */}
+      <section className="band band-alt">
+        <div className="container">
+          <SectionHead
+            eyebrow="The amnesty list"
+            title={
+              <>
+                Judged against you, <em>never an average.</em>
+              </>
+            }
+            lede="These are never scored. They are how you speak, not how well you speak."
+          />
+          <div className="amnesty-list" data-reveal>
+            <span className="amnesty-item">
+              <span className="tick">✓</span> Your accent
+            </span>
+            <span className="amnesty-item">
+              <span className="tick">✓</span> Your pace
+            </span>
+            <span className="amnesty-item">
+              <span className="tick">✓</span> Your pauses
+            </span>
+            <span className="amnesty-item">
+              <span className="tick">✓</span> Your fillers
+            </span>
+          </div>
+          <p className="lede" style={{ marginTop: 24 }}>
+            None of these are scored. Unpause listens for the moment the answer lost its thread —
+            and says so in one plain sentence.
+          </p>
+        </div>
+      </section>
+
+      {/* Audio/face band */}
+      <section className="band">
+        <div className="container">
+          <SectionHead
+            eyebrow="Optional video"
+            title={
+              <>
+                Audio only. <em>Or audio and face.</em>
+              </>
+            }
+            lede="The video module is a mirror. It shows you what your face did at the moment your answer broke. Nothing it sees is stored or sent."
+          />
+          <div className="card-grid">
+            {videoCards.map((c) => (
+              <Card key={c.num} num={c.num} title={c.title}>
+                {c.children}
+              </Card>
+            ))}
+          </div>
+          <div className="button-row">
+            <Link href="/signup" className="btn btn-solid">
+              Start practising — free
+            </Link>
+            <Link href="/how-it-works" className="btn btn-ghost">
+              How the video module works
+            </Link>
+          </div>
+        </div>
+      </section>
+
+      {/* FAQ */}
+      <section className="band band-alt">
+        <div className="container">
+          <SectionHead
+            eyebrow="FAQ"
+            title={
+              <>
+                Questions people <em>actually ask</em>
+              </>
+            }
+          />
+          <div className="faq-grid">
+            {faqs.map((f, i) => (
+              <FaqItem key={f.q} q={f.q} a={f.a} />
+            ))}
+          </div>
+        </div>
+      </section>
+
+      <CtaBand
+        headline={
+          <>
+            Your next interview is not going to <em>rehearse you.</em>
+          </>
+        }
+        sub="One diagnosis, one retry, your own pace. Free in full."
+      />
+    </>
   );
 }
