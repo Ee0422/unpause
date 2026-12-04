@@ -198,9 +198,25 @@ def draw_hud(frame, pipeline, coach, calibrating, face, outfit, modes=None,
             g = (outfit.get("garment") or {})
             if g.get("label"):
                 lines.append(("Wearing: %s" % g["label"], (120, 220, 120)))
-            lines.append(("Outfit: %d  %s" % (outfit["color_match"],
-                                              outfit["aura"]["label"].title()),
+            # full outfit breakdown: color/formality/aura + grooming detail
+            lines.append(("Outfit color: %d" % outfit["color_match"],
                           (255, 255, 255)))
+            lines.append(("Formality: %d" % outfit.get("formality", 0),
+                          (255, 255, 255)))
+            lines.append(("Aura: %s" % outfit["aura"]["label"].title(),
+                          (255, 255, 255)))
+            gm = outfit.get("grooming") or {}
+            if gm.get("hair_tidy") is not None:
+                lines.append(("Hair: %s" % ("tidy" if gm["hair_tidy"] else "messy"),
+                              (120, 220, 120) if gm["hair_tidy"] else (255, 170, 120)))
+            if gm.get("shine_ratio") is not None:
+                lines.append(("Shine: %.0f%%" % (gm["shine_ratio"] * 100),
+                              (120, 220, 120) if gm["shine_ratio"] <= 0.10
+                              else (255, 170, 120)))
+            if gm.get("skin_evenness") is not None:
+                ev = int(gm["skin_evenness"] * 100)
+                lines.append(("Skin even: %d%%" % ev,
+                              (120, 220, 120) if ev >= 55 else (255, 170, 120)))
         if modes is not None and modes.outfit:
             if outfit_countdown == "checking":
                 lines.append(("Outfit: capturing...", (120, 220, 255)))
