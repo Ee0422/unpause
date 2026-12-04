@@ -194,36 +194,42 @@ def draw_hud(frame, pipeline, coach, calibrating, face, outfit, modes=None,
                           % (v.get("energy_ratio"), v.get("pace_peaks_per_s") or 0,
                              v.get("recent_pauses_10s")), (255, 255, 255)))
     if modes is None or modes.outfit:
+        in_focus = isinstance(outfit_countdown, int) and outfit_countdown > 0
         if outfit:
             g = (outfit.get("garment") or {})
             if g.get("label"):
                 lines.append(("Wearing: %s" % g["label"], (120, 220, 120)))
-            # full outfit breakdown: color/formality/aura + grooming detail
-            lines.append(("Outfit color: %d" % outfit["color_match"],
-                          (255, 255, 255)))
-            lines.append(("Formality: %d" % outfit.get("formality", 0),
-                          (255, 255, 255)))
-            lines.append(("Aura: %s" % outfit["aura"]["label"].title(),
-                          (255, 255, 255)))
-            gm = outfit.get("grooming") or {}
-            if gm.get("hair_tidy") is not None:
-                lines.append(("Hair: %s" % ("tidy" if gm["hair_tidy"] else "messy"),
-                              (120, 220, 120) if gm["hair_tidy"] else (255, 170, 120)))
-            if gm.get("shine_ratio") is not None:
-                lines.append(("Shine: %.0f%%" % (gm["shine_ratio"] * 100),
-                              (120, 220, 120) if gm["shine_ratio"] <= 0.10
-                              else (255, 170, 120)))
-            if gm.get("skin_evenness") is not None:
-                ev = int(gm["skin_evenness"] * 100)
-                lines.append(("Skin even: %d%%" % ev,
-                              (120, 220, 120) if ev >= 55 else (255, 170, 120)))
+            if in_focus:
+                # full outfit breakdown, shown only during the 10 s window
+                lines.append(("Outfit color: %d" % outfit["color_match"],
+                              (255, 255, 255)))
+                lines.append(("Formality: %d" % outfit.get("formality", 0),
+                              (255, 255, 255)))
+                lines.append(("Aura: %s" % outfit["aura"]["label"].title(),
+                              (255, 255, 255)))
+                gm = outfit.get("grooming") or {}
+                if gm.get("hair_tidy") is not None:
+                    lines.append(("Hair: %s" % ("tidy" if gm["hair_tidy"] else "messy"),
+                                  (120, 220, 120) if gm["hair_tidy"] else (255, 170, 120)))
+                if gm.get("shine_ratio") is not None:
+                    lines.append(("Shine: %.0f%%" % (gm["shine_ratio"] * 100),
+                                  (120, 220, 120) if gm["shine_ratio"] <= 0.10
+                                  else (255, 170, 120)))
+                if gm.get("skin_evenness") is not None:
+                    ev = int(gm["skin_evenness"] * 100)
+                    lines.append(("Skin even: %d%%" % ev,
+                                  (120, 220, 120) if ev >= 55 else (255, 170, 120)))
+            else:
+                # window over: collapse to a one-line summary
+                lines.append(("Outfit: %d  %s" % (outfit["color_match"],
+                                                  outfit["aura"]["label"].title()),
+                              (255, 255, 255)))
         if modes is not None and modes.outfit:
             if outfit_countdown == "checking":
                 lines.append(("Outfit: capturing...", (120, 220, 255)))
-            elif outfit_countdown is not None and outfit_countdown > 0:
-                # 10 s post-check window: facial tips are muted
-                lines.append(("Facial tips paused %ds" % outfit_countdown,
-                              (170, 170, 170)))
+            elif in_focus:
+                lines.append(("Facial tips paused %ds (outfit focus)"
+                              % outfit_countdown, (170, 170, 170)))
             else:
                 lines.append(("Press 4 = outfit check", (170, 170, 170)))
 
