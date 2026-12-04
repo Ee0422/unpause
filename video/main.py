@@ -200,25 +200,27 @@ def draw_hud(frame, pipeline, coach, calibrating, face, outfit, modes=None,
             if g.get("label"):
                 lines.append(("Wearing: %s" % g["label"], (120, 220, 120)))
             if in_focus:
-                # full outfit breakdown, shown only during the 10 s window
-                lines.append(("Outfit color: %d" % outfit["color_match"],
-                              (255, 255, 255)))
-                lines.append(("Formality: %d" % outfit.get("formality", 0),
-                              (255, 255, 255)))
-                lines.append(("Aura: %s" % outfit["aura"]["label"].title(),
-                              (255, 255, 255)))
+                # full outfit breakdown, shown only during the 10 s window.
+                # Values are bolded white; good readings green, warnings orange.
+                OK, WARN = (120, 220, 120), (255, 170, 90)
+                cm, fm = outfit["color_match"], outfit.get("formality", 0)
+                lines.append(("Outfit color  %d/100" % cm,
+                              OK if cm >= 70 else WARN))
+                lines.append(("Formality    %d/100" % fm,
+                              OK if 55 <= fm < 88 else WARN))
+                lines.append(("Aura         %s" % outfit["aura"]["label"].title(),
+                              (220, 220, 220)))
                 gm = outfit.get("grooming") or {}
                 if gm.get("hair_tidy") is not None:
-                    lines.append(("Hair: %s" % ("tidy" if gm["hair_tidy"] else "messy"),
-                                  (120, 220, 120) if gm["hair_tidy"] else (255, 170, 120)))
+                    lines.append(("Hair         %s" % ("tidy" if gm["hair_tidy"] else "messy"),
+                                  OK if gm["hair_tidy"] else WARN))
                 if gm.get("shine_ratio") is not None:
-                    lines.append(("Shine: %.0f%%" % (gm["shine_ratio"] * 100),
-                                  (120, 220, 120) if gm["shine_ratio"] <= 0.10
-                                  else (255, 170, 120)))
+                    lines.append(("Shine        %d%%" % round(gm["shine_ratio"] * 100),
+                                  OK if gm["shine_ratio"] <= 0.10 else WARN))
                 if gm.get("skin_evenness") is not None:
                     ev = int(gm["skin_evenness"] * 100)
-                    lines.append(("Skin even: %d%%" % ev,
-                                  (120, 220, 120) if ev >= 55 else (255, 170, 120)))
+                    lines.append(("Skin even    %d%%" % ev,
+                                  OK if ev >= 55 else WARN))
             else:
                 # window over: collapse to a one-line summary
                 lines.append(("Outfit: %d  %s" % (outfit["color_match"],
@@ -228,16 +230,22 @@ def draw_hud(frame, pipeline, coach, calibrating, face, outfit, modes=None,
             if outfit_countdown == "checking":
                 lines.append(("Outfit: capturing...", (120, 220, 255)))
             elif in_focus:
-                lines.append(("Facial tips paused %ds (outfit focus)"
-                              % outfit_countdown, (170, 170, 170)))
+                lines.append(("Facial tips paused (outfit focus)",
+                              (170, 170, 170)))
             else:
                 lines.append(("Press 4 = outfit check", (170, 170, 170)))
 
     # panel size grows with actual content so nothing overflows the box
+    # outfit-focus mode: hide the smile/distress/neutral bars (outfit focus),
+    # and draw the outfit detail lines larger for readability
+    in_focus = isinstance(outfit_countdown, int) and outfit_countdown > 0
     y0 = 38
     n_lines = len(lines)
-    panel_h = y0 + n_lines * 20 + 8 + 3 * 24 + 14  # lines + 3 state bars + pad
-    panel_w = max(200, 14 + max((len(ln) for ln, _ in lines), default=10) * 7)
+    detail_line_h = 26 if (modes is not None and modes.outfit and in_focus) else 20
+    detail_size = 16 if (modes is not None and modes.outfit and in_focus) else 13
+    bars_h = 0 if (modes is not None and modes.outfit and in_focus) else 3 * 24 + 8
+    panel_h = y0 + n_lines * detail_line_h + 14 + bars_h
+    panel_w = max(200, 14 + max((len(ln) for ln, _ in lines), default=10) * 8)
     overlay = frame.copy()
     cv2.rectangle(overlay, (0, 0), (panel_w, panel_h), (0, 0, 0), -1)
     cv2.addWeighted(overlay, 0.55, frame, 0.45, 0, frame)
@@ -245,11 +253,13 @@ def draw_hud(frame, pipeline, coach, calibrating, face, outfit, modes=None,
     frame = draw_text(frame, status, (8, 8), size=16,
                       color=(0, 200, 255) if calibrating else (80, 255, 120), bold=True)
     for i, (ln, color) in enumerate(lines):
-        frame = draw_text(frame, ln, (8, y0 + i * 20), size=13, color=color)
-    # explicit smile / distress / neutral bars (always shown — the core display)
-    frame = draw_state_bars(frame, 0, y0 + n_lines * 20 + 8,
-                            latest.get("expression_state") if (modes is None or modes.expression)
-                            else None)
+        frame = draw_text(frame, ln, (8, y0 + i * detail_line_h), size=detail_size,
+                          color=color)
+    # smile/distress/neutral bars: hidden during outfit focus (key-4 window)
+    if bars_h:
+        frame = draw_state_bars(frame, 0, y0 + n_lines * detail_line_h + 8,
+                                latest.get("expression_state")
+                                if (modes is None or modes.expression) else None)
 
     # mode switcher indicator (bottom-left, under the nudge banner area)
     if modes is not None:
