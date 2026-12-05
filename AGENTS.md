@@ -15,3 +15,8 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 Upgrade reminders emitted by this project's installed Next.js CLI during `next dev` or `next build` are part of the `experimental.agentUpgrade` workflow. Follow these reminders' instructions while respecting user instructions declining upgrades.
 
 <!-- END:nextjs-agent-upgrade -->
+
+## Project Task Tracker
+
+For unfinished features, launch blockers, database/auth decisions, and team/AI roadmap items, read [`TASKS.md`](./TASKS.md) at the repository root before planning or starting new work. Keep `audio/`, `video/`, `ai/`, and `stt/` boundaries intact unless explicitly modifying those core modules.
+
