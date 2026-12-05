@@ -186,6 +186,7 @@ class AudioCoachPipeline:
                 metrics=dm,
                 recent_pauses=self.extractor.pauses,
                 active_pause_ms=feats.active_pause_ms,
+                repetitions=[d for d in tw.disfluencies if d.kind == "repetition"],
             )
             score = compute_session_score(
                 t_ms=dm.t_ms,
@@ -369,6 +370,7 @@ class AudioCoachPipeline:
                             metrics=dm,
                             recent_pauses=self.extractor.pauses,
                             active_pause_ms=self._last_feats.active_pause_ms,
+                            repetitions=[d for d in final_tw.disfluencies if d.kind == "repetition"],
                         )
                     self.exporter.record_pauses(self.extractor.pauses)
                     self.exporter.record_transcript(final_tw)

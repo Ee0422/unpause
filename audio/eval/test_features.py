@@ -14,9 +14,9 @@ import numpy as np
 from audio.eval.run_eval import evaluate_fixture, load_wav_frames
 from audio.features.disfluency import detect_disfluencies
 from audio.features.dsp import AcousticFeatureExtractor, compute_rms_dbfs, estimate_f0_yin
-from audio.features.stt import ChunkedEnglishSTT, normalize_stt_gain, stitch_chunk_words
+from audio.features.stt import ChunkedEnglishSTT, merge_repetition_sightings, normalize_stt_gain, stitch_chunk_words
 from audio.features.vad import VoiceActivityDetector
-from audio.schemas import WordToken
+from audio.schemas import DisfluencyHit, WordToken
 
 SAMPLE_RATE_HZ = 16000
 
@@ -346,6 +346,47 @@ class TestStage1Features(unittest.TestCase):
             (8350, "filler", "ah"),
         ]
         self.assertEqual(summary, expected)
+
+    def test_disfluency_catches_ehm_and_stretched_hesitations(self) -> None:
+        # Whisper spells hesitations many ways; every one must count, real words must not.
+        words = [
+            WordToken("Ehm,", 100, 300, 0.4),     # FLAG
+            WordToken("I", 350, 420, 0.99),
+            WordToken("am", 450, 600, 0.99),      # real word -> IGNORE
+            WordToken("emm", 650, 850, 0.5),      # FLAG
+            WordToken("with", 900, 1050, 0.99),
+            WordToken("him,", 1100, 1250, 0.99),  # real word -> IGNORE
+            WordToken("hmmm...", 1300, 1600, 0.3),  # FLAG
+            WordToken("ummmm", 1650, 1900, 0.4),  # FLAG
+            WordToken("ehm-ehm", 1950, 2300, 0.4),  # FLAG (hyphen-joined run)
+        ]
+        hits = detect_disfluencies(words, utterance_start_ms=100)
+        self.assertEqual(
+            [(h.t_ms, h.text) for h in hits if h.kind == "filler"],
+            [(100, "ehm"), (650, "emm"), (1300, "hmmm"), (1650, "ummmm"), (1950, "ehm-ehm")],
+        )
+
+    def test_repeat_across_sentence_end_is_not_a_stutter(self) -> None:
+        # Whisper chunk-edge artifact "…reporting system. System." must not count; "We, we" must.
+        words = [
+            WordToken("reporting", 0, 300, 0.9),
+            WordToken("system.", 320, 600, 0.9),
+            WordToken("System.", 650, 900, 0.8),
+            WordToken("We,", 1000, 1150, 0.9),
+            WordToken("we", 1200, 1350, 0.9),
+            WordToken("rebuilt", 1400, 1700, 0.9),
+        ]
+        reps = [h.text for h in detect_disfluencies(words) if h.kind == "repetition"]
+        self.assertEqual(reps, ["we we"])
+
+    def test_repetition_sightings_survive_whisper_tidying(self) -> None:
+        # Pass 1 heard "we we we" (two hits); pass 2 re-decoded it as a single "we".
+        hit = lambda t: DisfluencyHit(t_ms=t, end_ms=t + 150, text="we we", kind="repetition", confidence=0.9)
+        merged = merge_repetition_sightings((), [hit(3540), hit(3700)])
+        self.assertEqual([h.t_ms for h in merged], [3540, 3700])
+        # A repetition still present in the transcript absorbs only ONE matching sighting.
+        merged = merge_repetition_sightings((hit(3545),), [hit(3540), hit(3700)])
+        self.assertEqual(sorted(h.t_ms for h in merged), [3545, 3700])
 
     def test_stt_seam_deduplication_preserves_mid_chunk_stutters(self) -> None:
         committed = [

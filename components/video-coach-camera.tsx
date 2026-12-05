@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
 export type PracticePhase = "setup" | "live" | "review";
 
@@ -75,9 +75,58 @@ interface VideoCoachCameraProps {
   segmentLabel: string;
   enabled: boolean;
   interviewerSpeaking?: boolean;
+  /** Shown on the interviewer panel when self-view is hidden or the camera is off. */
+  interviewerName?: string;
+  /** True while the floor is open for the candidate's answer. */
+  candidateTurn?: boolean;
   bridgeStatus: "checking" | "online" | "offline";
   onBridgeOffline?: () => void;
   onRetryBridge?: () => void;
+}
+
+const SELF_VIEW_STORAGE_KEY = "unpause_hide_self_view";
+
+/**
+ * What fills the camera tile when the candidate is not watching themselves:
+ * the interviewer, like the other side of a video call.
+ */
+function InterviewerPresence({
+  name,
+  phase,
+  speaking,
+  candidateTurn,
+  note,
+  action,
+}: {
+  name: string;
+  phase: PracticePhase;
+  speaking: boolean;
+  candidateTurn: boolean;
+  note: string;
+  action?: ReactNode;
+}) {
+  const initial = name.replace(/^your\s+/i, "").trim().charAt(0).toUpperCase() || "I";
+  const status =
+    phase === "setup"
+      ? "Ready when you are"
+      : phase === "review"
+        ? "Interview finished"
+        : speaking
+          ? "Speaking…"
+          : candidateTurn
+            ? "Your turn — listening"
+            : "Thinking…";
+  return (
+    <div className="vc-presence">
+      <div className={`vc-presence-avatar${speaking && phase === "live" ? " speaking" : ""}`}>
+        <span>{initial}</span>
+      </div>
+      <p className="vc-presence-name">{name}</p>
+      <p className={`vc-presence-status${candidateTurn && phase === "live" ? " go" : ""}`}>{status}</p>
+      <p className="vc-presence-note">{note}</p>
+      {action}
+    </div>
+  );
 }
 
 function clampPct(v: number | null | undefined) {
@@ -109,6 +158,8 @@ export default function VideoCoachCamera({
   segmentLabel,
   enabled,
   interviewerSpeaking = false,
+  interviewerName = "Your interviewer",
+  candidateTurn = false,
   bridgeStatus,
   onBridgeOffline,
   onRetryBridge,
@@ -125,6 +176,25 @@ export default function VideoCoachCamera({
   const [preCheck, setPreCheck] = useState<FirstImpression | null>(null);
   const [preCheckError, setPreCheckError] = useState<string | null>(null);
   const [hud, setHud] = useState<FrameResponse | null>(null);
+  // Hides the candidate's own video without stopping the camera, so eye contact
+  // and framing are still observed. Remembered between sessions.
+  const [selfViewHidden, setSelfViewHidden] = useState(false);
+
+  useEffect(() => {
+    try {
+      setSelfViewHidden(window.localStorage.getItem(SELF_VIEW_STORAGE_KEY) === "1");
+    } catch {}
+  }, []);
+
+  const toggleSelfView = useCallback(() => {
+    setSelfViewHidden((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(SELF_VIEW_STORAGE_KEY, next ? "1" : "0");
+      } catch {}
+      return next;
+    });
+  }, []);
 
   const stopCamera = useCallback(() => {
     if (streamRef.current) {
@@ -317,17 +387,20 @@ export default function VideoCoachCamera({
   if (!enabled) {
     return (
       <div className="room-camera room-camera-plain vc-camera" aria-label="Voice-only session">
-        <div className="vc-cam-fallback">
-          <p className="vc-cam-fallback-title">Camera off</p>
-          <p className="vc-cam-fallback-sub">
-            Voice-only practice. Your answers, follow-ups, and debrief work in full.
-          </p>
-          {bridgeStatus === "offline" && onRetryBridge && (
-            <button type="button" className="vc-btn" onClick={onRetryBridge}>
-              Retry connection
-            </button>
-          )}
-        </div>
+        <InterviewerPresence
+          name={interviewerName}
+          phase={phase}
+          speaking={interviewerSpeaking}
+          candidateTurn={candidateTurn}
+          note="Voice-only practice. Your answers, follow-ups and debrief work in full."
+          action={
+            bridgeStatus === "offline" && onRetryBridge ? (
+              <button type="button" className="vc-btn" onClick={onRetryBridge}>
+                Retry connection
+              </button>
+            ) : undefined
+          }
+        />
       </div>
     );
   }
@@ -366,8 +439,23 @@ export default function VideoCoachCamera({
         autoPlay
         playsInline
         muted
-        style={{ opacity: camStatus === "ready" ? 1 : 0 }}
+        style={{ opacity: camStatus === "ready" && !selfViewHidden ? 1 : 0 }}
       />
+
+      {camStatus === "ready" && selfViewHidden && (
+        <InterviewerPresence
+          name={interviewerName}
+          phase={phase}
+          speaking={interviewerSpeaking}
+          candidateTurn={candidateTurn}
+          note="Self-view hidden. Your camera is still on and eye contact still counts, so look at the lens."
+          action={
+            <button type="button" className="vc-btn" onClick={toggleSelfView}>
+              Show me
+            </button>
+          }
+        />
+      )}
 
       {camStatus !== "ready" && (
         <div className="vc-cam-fallback">
@@ -403,6 +491,16 @@ export default function VideoCoachCamera({
               disabled={checkingPre}
             >
               {checkingPre ? "Checking…" : "Check framing"}
+            </button>
+          )}
+          {camStatus === "ready" && !selfViewHidden && (
+            <button
+              type="button"
+              className="vc-btn"
+              onClick={toggleSelfView}
+              title="Hide your own video. The camera keeps reading eye contact."
+            >
+              Hide me
             </button>
           )}
           <button type="button" className="vc-btn" onClick={toggleCameraPause}>

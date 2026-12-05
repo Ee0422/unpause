@@ -14,13 +14,32 @@ from typing import Any
 
 import numpy as np
 
-from audio.features.disfluency import CORE_FILLERS, count_hedges, detect_disfluencies, normalize_token
-from audio.schemas import AudioFrame, TranscriptWindow, WordToken
+from audio.features.disfluency import count_hedges, detect_disfluencies, is_vocal_filler, normalize_token
+from audio.schemas import AudioFrame, DisfluencyHit, TranscriptWindow, WordToken
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_WHISPER_MODEL = "tiny.en"
-VERBATIM_INITIAL_PROMPT = "Um, uh, er, ah, hmm."
+VERBATIM_INITIAL_PROMPT = "Um, uh, ehm, er, ah, hmm."
+
+
+def merge_repetition_sightings(
+    disfluencies: tuple[DisfluencyHit, ...] | list[DisfluencyHit],
+    sightings: list[DisfluencyHit] | tuple[DisfluencyHit, ...],
+) -> tuple[DisfluencyHit, ...]:
+    """Add repetitions seen in earlier decode passes that the stitched transcript no longer contains."""
+    merged = list(disfluencies)
+    # Each repetition already in the transcript absorbs at most one matching sighting, so a stutter
+    # like "we we we" (two hits ~200 ms apart) is never collapsed into one.
+    unmatched = [d for d in merged if d.kind == "repetition"]
+    for s in sightings:
+        match = next((d for d in unmatched if d.text == s.text and abs(d.t_ms - s.t_ms) <= 700), None)
+        if match is not None:
+            unmatched.remove(match)
+            continue
+        merged.append(s)
+    merged.sort(key=lambda h: (h.t_ms, h.kind))
+    return tuple(merged)
 
 
 def normalize_stt_gain(
@@ -168,6 +187,10 @@ class ChunkedEnglishSTT:
         self._voiced_frames_in_hop = 0
         self._all_words: list[WordToken] = []
         self._rolling_words: list[WordToken] = []
+        # Repetitions heard in ANY decode pass. Whisper often transcribes "we we we" correctly at the
+        # unstable right edge of one chunk, then "tidies" it to "we" when the next chunk re-decodes the
+        # same audio, so the stitched transcript alone loses most stutters.
+        self._repetition_sightings: list[DisfluencyHit] = []
         self._decode_calls = 0
         self._total_stt_compute_s = 0.0
         self._buffer_resets = 0
@@ -175,6 +198,26 @@ class ChunkedEnglishSTT:
         self._skipped_silent_hops = 0
         self._skipped_short_slices = 0
         self._decode_errors = 0
+        self._hallucinated_segments = 0
+
+    @property
+    def repetition_sightings(self) -> tuple[DisfluencyHit, ...]:
+        return tuple(self._repetition_sightings)
+
+    def _record_repetition_sightings(self, segments: list[list[WordToken]]) -> None:
+        """Keep repetitions from one decode pass, de-duplicated only against EARLIER passes.
+
+        Detection runs per Whisper segment: a word duplicated across a segment boundary
+        ("…shipped the critical. | critical.") is a decoding artifact, not a stutter.
+        """
+        earlier = list(self._repetition_sightings)
+        for seg_words in segments:
+            for hit in detect_disfluencies(seg_words):
+                if hit.kind != "repetition" or hit.confidence < 0.3:
+                    continue
+                if any(h.text == hit.text and abs(h.t_ms - hit.t_ms) <= 700 for h in earlier):
+                    continue
+                self._repetition_sightings.append(hit)
 
     @property
     def all_words(self) -> tuple[WordToken, ...]:
@@ -277,10 +320,19 @@ class ChunkedEnglishSTT:
 
         safe_end_ms = t_now_ms if final else max(slice_start_ms, t_now_ms - self.right_lookahead_ms)
         decoded_words: list[WordToken] = []
+        heard_segments: list[list[WordToken]] = []  # includes the not-yet-committed right edge
         for seg in raw_segments:
             seg_lower = str(getattr(seg, "text", "")).strip().lower()
             if "thank you for watching" in seg_lower or "thanks for watching" in seg_lower:
                 continue
+            # With a single decoding temperature, faster-whisper still returns segments that FAILED the
+            # compression-ratio check: looping hallucinations ("the first time the first time …"),
+            # typically over audio muted while a cue plays. Drop them.
+            if float(getattr(seg, "compression_ratio", 0.0) or 0.0) > 2.4:
+                self._hallucinated_segments += 1
+                continue
+            heard_words: list[WordToken] = []
+            heard_segments.append(heard_words)
             for w in getattr(seg, "words", None) or []:
                 raw_text = str(getattr(w, "word", "")).strip()
                 cleaned = raw_text.lstrip("-").strip()
@@ -288,7 +340,7 @@ class ChunkedEnglishSTT:
                 if not norm:
                     continue
                 prob = float(max(0.0, min(1.0, float(getattr(w, "probability", 1.0)))))
-                if prob < 0.15 and norm not in CORE_FILLERS:
+                if prob < 0.15 and not is_vocal_filler(norm):
                     continue
                 raw_start = float(getattr(w, "start", 0.0))
                 raw_end = float(getattr(w, "end", raw_start))
@@ -302,6 +354,7 @@ class ChunkedEnglishSTT:
                 end_ms = min(max(unclamped_end_ms, start_ms), slice_end_ms)
                 if start_ms != unclamped_start_ms or end_ms != unclamped_end_ms:
                     self._clamped_word_timestamps += 1
+                heard_words.append(WordToken(word=cleaned, start_ms=start_ms, end_ms=end_ms, probability=prob))
                 if not final and ((start_ms + end_ms) / 2.0) > safe_end_ms:
                     continue
                 decoded_words.append(
@@ -310,6 +363,7 @@ class ChunkedEnglishSTT:
 
         self._decode_calls += 1
         self._total_stt_compute_s += time.perf_counter() - t0
+        self._record_repetition_sightings(heard_segments)
 
         self._all_words = stitch_chunk_words(
             committed=self._all_words,
@@ -333,7 +387,10 @@ class ChunkedEnglishSTT:
             effective_window_ms = min(self.window_ms, max(0, t_now_ms - origin_ms))
 
         utterance_start = self._first_speech_ms if self._first_speech_ms is not None else win_start
-        disfluencies = detect_disfluencies(self._rolling_words, utterance_start_ms=utterance_start)
+        disfluencies = merge_repetition_sightings(
+            detect_disfluencies(self._rolling_words, utterance_start_ms=utterance_start),
+            [h for h in self._repetition_sightings if h.end_ms >= win_start and h.t_ms <= t_now_ms],
+        )
         filler_hits = [d for d in disfluencies if d.kind in ("filler", "contextual_so")]
         rep_hits = [d for d in disfluencies if d.kind == "repetition"]
 

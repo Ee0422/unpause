@@ -310,6 +310,97 @@ def generate_interview_plan(
     return {"questions": fallback_qs, "role_label": role_clean, "source": "standard"}
 
 
+DISCOURSE_FILLERS = {"like", "basically", "actually", "literally", "you know", "i mean", "sort of", "kind of", "so"}
+
+
+def _issue(quote: str, problem: str, fix: str) -> dict[str, str]:
+    return {"quote": quote.strip(), "problem": problem.strip(), "fix": fix.strip()}
+
+
+def _filler_issue(delivery: dict[str, Any], min_count: int = 3) -> dict[str, str] | None:
+    breakdown = delivery.get("filler_breakdown") or {}
+    total = int(delivery.get("fillers_count") or 0)
+    if total < min_count or not breakdown:
+        return None
+    ranked = sorted(breakdown.items(), key=lambda kv: -int(kv[1]))
+    word, n = ranked[0]
+    problem = f"You said “{word}” {n} time{'s' if int(n) != 1 else ''}"
+    if len(ranked) > 1 and int(ranked[1][1]) >= 2:
+        problem += f", and “{ranked[1][0]}” {ranked[1][1]} times"
+    problem += "."
+    if word in DISCOURSE_FILLERS:
+        fix = f"Cut “{word}”. Every sentence above works without it, so just drop it."
+    else:
+        fix = (
+            f"Don't say “{word}”. When you need a second to think, close your mouth and stay silent. "
+            "A one-second pause sounds confident; a filler sounds unsure."
+        )
+    return _issue(str(delivery.get("filler_example") or ""), problem, fix)
+
+
+def _pause_issue(delivery: dict[str, Any], min_ms: int = 2500) -> dict[str, str] | None:
+    pause_ms = int(delivery.get("longest_pause_ms") or 0)
+    if pause_ms < min_ms:
+        return None
+    secs = round(pause_ms / 1000.0, 1)
+    before = str(delivery.get("pause_before") or "").strip()
+    after = str(delivery.get("pause_after") or "").strip()
+    quote = f"…{before} [{secs}s silence] {after}…" if (before or after) else ""
+    return _issue(
+        quote,
+        f"You went silent for {secs} seconds mid-answer and lost your thread.",
+        "Before you start, decide three beats: the situation, what you did, the result. "
+        "If you get lost, say the next beat out loud (“So what I did was…”) instead of searching in silence.",
+    )
+
+
+def _delivery_issue(delivery: dict[str, Any], word_count: int) -> dict[str, str] | None:
+    """The single most important delivery problem, with the exact moment it happened."""
+    wpm = delivery.get("wpm")
+    eye = delivery.get("eye_contact_pct")
+    fillers = int(delivery.get("fillers_count") or 0)
+    per_100 = (fillers / max(1, word_count)) * 100
+
+    if fillers >= 5 or (fillers >= 3 and per_100 >= 6):
+        return _filler_issue(delivery)
+    pause = _pause_issue(delivery, 3000)
+    if pause:
+        return pause
+    if wpm and wpm > 180:
+        return _issue(
+            "",
+            f"You spoke at about {round(wpm)} words per minute. That is too fast to follow; aim for 130–160.",
+            "Stop completely at every full stop. After you say a number or a result, wait one beat before the next sentence.",
+        )
+    if wpm and wpm < 100 and word_count >= 20:
+        return _issue(
+            "",
+            f"You spoke at about {round(wpm)} words per minute, which drags; aim for 130–160.",
+            "Know your next sentence before you start it, and say it in one go instead of word by word.",
+        )
+    filler = _filler_issue(delivery)
+    if filler:
+        return filler
+    pause = _pause_issue(delivery)
+    if pause:
+        return pause
+    if eye is not None and eye < 60:
+        return _issue(
+            "",
+            f"You looked at the camera only {eye}% of the time.",
+            "Look at the lens, not at your own video, whenever you state a result. "
+            "Try “Hide me” so there is nothing else on screen to look at.",
+        )
+    return None
+
+
+def _last_words(text: str, n: int = 12) -> str:
+    words = (text or "").split()
+    if not words:
+        return ""
+    return ("…" if len(words) > n else "") + " ".join(words[-n:])
+
+
 def _fallback_evaluate_fast(
     question: str,
     answer_text: str,
@@ -318,17 +409,20 @@ def _fallback_evaluate_fast(
 ) -> dict[str, Any]:
     words = re.findall(r"[a-zA-Z0-9']+", answer_text or "")
     wc = len(words)
-    wpm = delivery.get("wpm")
-    fillers = int(delivery.get("fillers_count") or 0)
-    longest_pause_ms = int(delivery.get("longest_pause_ms") or 0)
-    eye_pct = delivery.get("eye_contact_pct")
     has_numbers = bool(re.search(r"\b\d+(?:%|\s*(?:ms|s|x|k|m|days|weeks|users|people))?", answer_text or "", re.I))
 
     if wc == 0:
         return {
             "no_speech": True,
             "headline": "We didn't hear your answer",
-            "what_worked": "No speech was detected from your microphone.",
+            "issues": [
+                _issue(
+                    "",
+                    "No speech was picked up from your microphone.",
+                    "Check the microphone in Settings (and that the browser is allowed to use it), then try again.",
+                )
+            ],
+            "what_worked": "",
             "to_sharpen": "Check your microphone permission or input in Settings, then try again.",
             "followup_question": "",
             "spoken_response": "I didn't quite catch you there — check your microphone and give that answer another try.",
@@ -336,63 +430,106 @@ def _fallback_evaluate_fast(
 
     if wc < 8:
         followup = "" if is_followup else "Could you walk through a concrete example with the result?"
-        spoken = "That was a bit brief to judge yet — give two or three full sentences on what you did and what changed."
+        issue = _issue(
+            answer_text.strip(),
+            f"That was only {wc} words, which isn't enough to show what you did.",
+            "Answer in three sentences: the situation, what you personally did, and what changed because of it.",
+        )
+        spoken = f"That was a bit brief. {issue['fix']}"
         if followup:
             spoken = f"{spoken} {followup}"
         return {
             "no_speech": False,
-            "headline": "Too brief to judge yet",
-            "what_worked": "You kept it short, so the opening came through cleanly.",
-            "to_sharpen": "Give at least two or three full sentences covering what you did and what changed.",
+            "headline": "Too short to show what you did",
+            "issues": [issue],
+            "what_worked": "",
+            "to_sharpen": issue["fix"],
             "followup_question": followup,
             "spoken_response": spoken,
         }
 
-    # Pick most helpful content + delivery observation
+    issues: list[dict[str, str]] = []
     if not has_numbers:
-        headline = "Good context — add the concrete outcome"
-        what_worked = "You explained the situation clearly in plain language."
-        to_sharpen = "Close with one measurable result or concrete change so the interviewer sees your impact."
-    elif wpm and wpm > 180:
-        headline = "Strong substance — slow your pace slightly"
-        what_worked = "You brought real specifics into the answer."
-        to_sharpen = f"You spoke around {round(wpm)} words per minute — pausing for half a beat after key points will let them land."
-    elif fillers >= 3:
-        headline = "Clear point — tighten filler words"
-        what_worked = "Your main point came through with relevant details."
-        to_sharpen = "Replace filler words with a short silent breath before moving to your next sentence."
-    elif longest_pause_ms >= 1800:
-        headline = "Solid answer — smooth out mid-story pauses"
-        what_worked = "You stayed on topic and included real details."
-        to_sharpen = "Outline the takeaway first, then walk through the steps so you don't search mid-sentence."
-    elif eye_pct is not None and eye_pct < 70:
-        headline = "Good answer — re-anchor your gaze at the end"
-        what_worked = "Your explanation was relevant and well-paced."
-        to_sharpen = "Glancing aside to think is fine, just look back at the camera as you land your conclusion."
+        issues.append(
+            _issue(
+                _last_words(answer_text),
+                "You ended without saying what changed, so the interviewer can't tell if it worked.",
+                "Finish with one sentence that starts “The result was…” and give a number or a concrete change "
+                "(for example: “The result was the weekly report went from two days to three hours.”).",
+            )
+        )
+    d_issue = _delivery_issue(delivery, wc)
+    if d_issue:
+        issues.append(d_issue)
+
+    if not issues:
+        headline = "Clear answer — tighten the opening"
+        issues.append(
+            _issue(
+                " ".join(answer_text.split()[:12]) + ("…" if wc > 12 else ""),
+                "The first sentence is setup, so your result arrives late.",
+                "Open with the outcome in one sentence, then explain how you got there.",
+            )
+        )
+    elif not has_numbers:
+        headline = "Add the result you achieved"
     else:
-        headline = "Strong, clear answer"
-        what_worked = "Well-paced, direct, and grounded in concrete details."
-        to_sharpen = "Try trimming the setup by one sentence next time so your result arrives even faster."
+        headline = "Good substance — fix the delivery"
 
     followup = ""
     if not is_followup:
-        if not has_numbers:
-            followup = "What specifically changed or improved as a result of what you did?"
-        else:
-            followup = "What was the toughest trade-off in that situation, and why did you choose that path?"
+        followup = (
+            "What specifically changed or improved as a result of what you did?"
+            if not has_numbers
+            else "What was the toughest trade-off in that situation, and why did you choose that path?"
+        )
 
-    spoken = f"{what_worked} {to_sharpen}"
+    spoken = f"{issues[0]['problem']} {issues[0]['fix']}"
     if followup:
         spoken = f"{spoken} Here is a follow-up: {followup}"
 
     return {
         "no_speech": False,
         "headline": headline,
-        "what_worked": what_worked,
-        "to_sharpen": to_sharpen,
+        "issues": issues[:3],
+        "what_worked": "",
+        "to_sharpen": issues[0]["fix"],
         "followup_question": followup,
         "spoken_response": spoken,
     }
+
+
+def _clean_issues(raw: Any, answer_text: str, limit: int = 2) -> list[dict[str, str]]:
+    """Keep model issues that are well-formed; drop quotes the candidate never actually said."""
+    out: list[dict[str, str]] = []
+    if not isinstance(raw, list):
+        return out
+    norm_answer = re.sub(r"[^a-z0-9 ]", "", (answer_text or "").lower())
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        problem = str(item.get("problem") or "").strip()
+        fix = str(item.get("fix") or "").strip()
+        if not problem or not fix:
+            continue
+        quote = str(item.get("quote") or "").strip().strip("\"“”")
+        norm_quote = re.sub(r"[^a-z0-9 ]", "", quote.lower()).strip()
+        if norm_quote and norm_quote not in norm_answer:
+            quote = ""
+        out.append(_issue(quote, problem, fix))
+        if len(out) >= limit:
+            break
+    return out
+
+
+ISSUE_RULES = (
+    "Each issue must be anchored in what the candidate actually said:\n"
+    '- "quote": copy 4-14 words VERBATIM from their answer where the problem happens (or "" if the problem is something missing entirely).\n'
+    '- "problem": what is wrong there, in plain words, max 20 words. Never vague labels like "lacked clarity" or "disjointed" on their own; say what exactly is missing or wrong.\n'
+    '- "fix": exactly what to say or do instead, max 35 words. Include an example sentence built from THEIR story in quotes '
+    '(e.g. Say: "I rewrote the import step, which cut load time from 8 to 2 seconds."). Never invent companies or numbers they did not mention; use [your number] as a placeholder.\n'
+    "No praise. No generic advice like \"be more specific\" unless you show the specific sentence.\n"
+)
 
 
 def evaluate_answer_fast(
@@ -402,7 +539,7 @@ def evaluate_answer_fast(
     role: str = "",
     is_followup: bool = False,
 ) -> dict[str, Any]:
-    """Return instant fast Content + Delivery feedback + 1 probing follow-up."""
+    """Return instant, quote-anchored feedback (content from the model, delivery from measurements) + 1 follow-up."""
     deliv = delivery or {}
     text = (answer_text or "").strip()
     words = re.findall(r"[a-zA-Z0-9']+", text)
@@ -410,63 +547,79 @@ def evaluate_answer_fast(
     if len(words) < 6:
         return fallback
 
-    compact_deliv = {
-        k: v
-        for k, v in {
-            "wpm": deliv.get("wpm"),
-            "fillers": deliv.get("fillers_count"),
-            "longest_pause_s": round(deliv["longest_pause_ms"] / 1000.0, 1)
-            if deliv.get("longest_pause_ms")
-            else None,
-            "eye_contact_pct": deliv.get("eye_contact_pct"),
-        }.items()
-        if v is not None
-    }
-
     followup_rule = (
         'Set "followup_question" to "". '
-        'For "spoken_response", write 1-2 warm, direct spoken sentences reacting to their answer and naming the main adjustment.'
+        'For "spoken_response", write 1-2 direct spoken sentences naming the #1 content fix and how to do it.'
         if is_followup
         else 'Set "followup_question" to 1 sharp, natural follow-up question probing a specific claim, gap, or missing outcome in their exact answer (under 22 words). '
-        'For "spoken_response", write 2 natural spoken sentences reacting directly as a real interviewer to what they said, giving the #1 fix warmly, and smoothly leading into the follow-up (under 45 words, plain prose only).'
+        'For "spoken_response", write 2 natural spoken sentences as a real interviewer: name the #1 fix concretely '
+        '(what they said, what to say instead), then lead into the follow-up (under 50 words, plain prose only).'
     )
 
     prompt = (
-        "You are a warm, sharp 1-on-1 interviewer giving instant feedback right after a candidate finishes one answer.\n"
+        "You are a direct 1-on-1 interview coach giving feedback right after a candidate finishes one answer.\n"
         f"Role: {role or 'General interview'}\n"
         f"Question asked: {question}\n"
-        f"Candidate spoken answer: {text[:1200]}\n"
-        f"Delivery measurements: {json.dumps(compact_deliv)}\n\n"
-        "Be honest, direct, and genuinely useful so they can fix issues immediately. No fluff or generic praise.\n"
-        "The transcript comes from live speech recognition; silently interpret obvious phonetic transcription slips "
-        "from context (for example, 'age bridge' in hardware means 'H-bridge'), and never penalize transcription typos.\n"
+        f"Candidate spoken answer (live transcript, fillers included): {text[:1400]}\n\n"
+        "Find the 1-2 most important CONTENT problems (not answering the question, no clear result, vague claim, "
+        "no personal role, rambling order). Delivery (fillers, pace, pauses) is measured separately; do not list it.\n"
+        + ISSUE_RULES
+        + "The transcript comes from live speech recognition; silently interpret obvious phonetic slips "
+        "(for example, 'age bridge' in hardware means 'H-bridge') and never quote or penalize them.\n"
         f"{followup_rule}\n"
         "Return JSON with exact keys:\n"
-        '{"headline": "4-7 word verdict", "what_worked": "1 concise sentence", '
-        '"to_sharpen": "1 specific sentence combining biggest content or delivery fix", '
+        '{"headline": "4-7 word verdict naming the main problem", '
+        '"issues": [{"quote": "...", "problem": "...", "fix": "..."}], '
         '"followup_question": "...", "spoken_response": "..."}'
     )
-    parsed = _call_gemini_json(prompt, tier="fast", timeout_s=9.0, max_output_tokens=360)
-    if isinstance(parsed, dict) and parsed.get("what_worked") and parsed.get("to_sharpen"):
-        followup_out = (
-            ""
-            if is_followup
-            else str(parsed.get("followup_question") or fallback["followup_question"]).strip()
-        )
-        spoken_out = str(parsed.get("spoken_response") or "").strip()
-        if not spoken_out:
-            spoken_out = f"{str(parsed['what_worked']).strip()} {str(parsed['to_sharpen']).strip()}"
-            if followup_out:
-                spoken_out = f"{spoken_out} {followup_out}"
-        return {
-            "no_speech": False,
-            "headline": str(parsed.get("headline") or fallback["headline"]).strip(),
-            "what_worked": str(parsed["what_worked"]).strip(),
-            "to_sharpen": str(parsed["to_sharpen"]).strip(),
-            "followup_question": followup_out,
-            "spoken_response": spoken_out,
-        }
-    return fallback
+    parsed = _call_gemini_json(prompt, tier="fast", timeout_s=9.0, max_output_tokens=520)
+    content_issues = _clean_issues(parsed.get("issues") if isinstance(parsed, dict) else None, text)
+    if not content_issues:
+        return fallback
+
+    issues = content_issues[:2]
+    d_issue = _delivery_issue(deliv, len(words))
+    if d_issue:
+        issues.append(d_issue)
+
+    followup_out = (
+        "" if is_followup else str(parsed.get("followup_question") or fallback["followup_question"]).strip()
+    )
+    spoken_out = str(parsed.get("spoken_response") or "").strip()
+    if not spoken_out:
+        spoken_out = f"{issues[0]['problem']} {issues[0]['fix']}"
+        if followup_out:
+            spoken_out = f"{spoken_out} {followup_out}"
+    return {
+        "no_speech": False,
+        "headline": str(parsed.get("headline") or fallback["headline"]).strip(),
+        "issues": issues,
+        "what_worked": "",
+        "to_sharpen": issues[0]["fix"],
+        "followup_question": followup_out,
+        "spoken_response": spoken_out,
+    }
+
+
+def _session_filler_priority(turns: list[dict[str, Any]]) -> tuple[str, str] | None:
+    """(filler word, priority sentence) for the session's most-used filler, if it was a real habit."""
+    totals: dict[str, int] = {}
+    example = ""
+    for t in turns:
+        deliv = t.get("delivery") or {}
+        for w, n in (deliv.get("filler_breakdown") or {}).items():
+            totals[w] = totals.get(w, 0) + int(n)
+        if not example and deliv.get("filler_example"):
+            example = str(deliv["filler_example"])
+    if not totals:
+        return None
+    word, n = max(totals.items(), key=lambda kv: kv[1])
+    if n < 4:
+        return None
+    where = f" (e.g. “{example}”)" if example else ""
+    if word in DISCOURSE_FILLERS:
+        return word, f"Cut “{word}”: you said it {n} times{where}. The sentences work without it."
+    return word, f"Stop saying “{word}”: you said it {n} times{where}. When you need time, stay silent for a second instead."
 
 
 def _fallback_debrief(
@@ -489,6 +642,12 @@ def _fallback_debrief(
             tags.append("Rushed pace" if w > 180 else ("Slow pace" if w < 105 else "Steady pace"))
         if deliv.get("eye_contact_pct") is not None:
             tags.append("Steady eye contact" if deliv["eye_contact_pct"] >= 80 else "Drifted off-camera")
+        issues = list(fb.get("issues") or [])
+        fu_fb = t.get("followup_feedback") or {}
+        for extra in fu_fb.get("issues") or []:
+            if len(issues) >= 4:
+                break
+            issues.append(extra)
         per_q.append(
             {
                 "question": t.get("question", ""),
@@ -496,10 +655,11 @@ def _fallback_debrief(
                 "followup_question": t.get("followup_question", ""),
                 "followup_answer": t.get("followup_answer", ""),
                 "tags": tags[:3],
-                "what_worked": fb.get("what_worked") or "Addressed the prompt directly.",
+                "issues": issues,
+                "what_worked": fb.get("what_worked") or "",
                 "what_was_missing": fb.get("to_sharpen") or "Include one specific outcome or number.",
                 "stronger_rewrite": (
-                    f"Start directly with the outcome, explain the key decision you made, and close with the measurable result."
+                    "Start directly with the outcome, explain the key decision you made, and close with the measurable result."
                     if ans
                     else ""
                 ),
@@ -508,6 +668,9 @@ def _fallback_debrief(
 
     strengths: list[str] = []
     priorities: list[str] = []
+    filler_p = _session_filler_priority(turns)
+    if filler_p:
+        priorities.append(filler_p[1])
     if video_review:
         strengths.extend(video_review.get("strengths") or [])
         for imp in video_review.get("improvements") or []:
@@ -516,17 +679,16 @@ def _fallback_debrief(
     sc = (audio_summary or {}).get("session_score") or {}
     if sc.get("pace_score_0_100", 0) >= 80:
         strengths.append("Controlled speaking pace that gave the listener room to follow.")
-    if sc.get("fluency_score_0_100", 100) < 75:
-        priorities.append("Replace filler words and mid-sentence pauses with a short silent breath before starting a point.")
 
     overall = (
         (video_review or {}).get("overall_impression")
-        or "You stayed engaged throughout the session. Lead with your main takeaway first and back it up with one concrete outcome on every answer."
+        or "Lead every answer with your result in one sentence, then back it up with what you personally did."
     )
     return {
         "overall_impression": overall,
         "strengths": strengths[:2] or ["Completed a full spoken practice session."],
-        "priorities": priorities[:2] or ["Open each answer with the result first, then walk through the steps."],
+        "priorities": priorities[:3]
+        or ["Open each answer with the result in one sentence (“I cut X from A to B”), then explain how."],
         "per_question": per_q,
     }
 
@@ -538,56 +700,70 @@ def build_full_debrief(
     audio_summary: dict[str, Any] | None = None,
     video_review: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Generate a cohesive Hiring-Manager Post-Review with per-question rewrites."""
+    """Post-interview debrief: quote-anchored problems per question, concrete priorities, and rewrites."""
     fallback = _fallback_debrief(turns, audio_summary, video_review)
     if not turns:
         return fallback
 
     compact_turns = []
     for t in turns[:6]:
+        deliv = t.get("delivery") or {}
         compact_turns.append(
             {
                 "question": t.get("question", ""),
                 "answer": (t.get("answer_text") or "")[:900],
                 "followup_question": t.get("followup_question", ""),
                 "followup_answer": (t.get("followup_answer") or "")[:600],
-                "delivery": t.get("delivery") or {},
+                "delivery": {
+                    k: deliv[k]
+                    for k in ("wpm", "fillers_count", "filler_breakdown", "filler_example", "longest_pause_ms", "eye_contact_pct")
+                    if deliv.get(k) not in (None, "", {})
+                },
             }
         )
 
     sc = (audio_summary or {}).get("session_score") or {}
     v_stats = (video_review or {}).get("stats") or {}
+    filler_p = _session_filler_priority(turns)
 
     prompt = (
-        "You are a senior hiring manager writing a clear, practical post-interview debrief.\n"
+        "You are a senior hiring manager writing a direct post-interview debrief whose only job is to help the "
+        "candidate fix their mistakes next time.\n"
         f"Role/topic: {role or 'General interview'}\n"
         f"Resume notes: {resume_text[:600] if resume_text else 'None'}\n"
         f"Audio scores (0-100): {json.dumps({k: round(sc[k]) for k in ('overall_score_0_100', 'fluency_score_0_100', 'pace_score_0_100', 'steadiness_score_0_100', 'clarity_score_0_100') if k in sc})}\n"
         f"Camera presence: {json.dumps({k: v_stats[k] for k in ('eye_contact_pct', 'composed_pct') if v_stats.get(k) is not None})}\n"
         f"Q&A turns:\n{json.dumps(compact_turns)}\n\n"
-        "For each Q&A turn, write honest feedback on BOTH content (relevance, structure, concrete proof) and delivery, "
-        "plus a 'stronger_rewrite' showing how the candidate's OWN real story would sound sharpened to a senior standard "
-        "(never invent fake companies/metrics; if an answer was empty, set stronger_rewrite to ''). "
-        "Silently interpret obvious speech-to-text phonetic slips from the role/resume context rather than repeating or penalizing them.\n"
+        "For each Q&A turn give up to 3 issues (content AND delivery) following these rules:\n"
+        + ISSUE_RULES
+        + "For each turn also write 'stronger_rewrite': how THEIR OWN story would sound fixed, 3-4 sentences, result first "
+        "(never invent companies or metrics; use [your number] where a number belongs; '' if the answer was empty).\n"
+        "'priorities': up to 3 habits to change next interview, most important first. Each one sentence pattern: "
+        "the habit, one real quoted moment from their answers where it happened, and the exact replacement. "
+        'Example: Lead with the result: in Q2 you opened with "so basically we had this project where" — open with '
+        '"I cut onboarding from two weeks to [your number] days by…" instead.\n'
+        "Silently interpret obvious speech-to-text slips rather than quoting or penalizing them.\n"
         "Return JSON with exact keys:\n"
-        '{"overall_impression": "2-3 concise sentences", '
-        '"strengths": ["up to 2 concise highlights"], '
-        '"priorities": ["up to 2 actionable next-interview adjustments"], '
-        '"per_question": [{"tags": ["2-3 short tags"], "what_worked": "1-2 sentences", '
-        '"what_was_missing": "1-2 sentences", "stronger_rewrite": "concise 3-4 sentence example rewrite"}]}'
+        '{"overall_impression": "2 sentences: the biggest pattern and its fix", '
+        '"strengths": ["up to 2 short highlights"], '
+        '"priorities": ["..."], '
+        '"per_question": [{"tags": ["2-3 short tags"], "issues": [{"quote": "...", "problem": "...", "fix": "..."}], '
+        '"what_was_missing": "1 sentence", "stronger_rewrite": "..."}]}'
     )
 
-    parsed = _call_gemini_json(prompt, tier="review", timeout_s=22.0, max_output_tokens=1400)
+    parsed = _call_gemini_json(prompt, tier="review", timeout_s=24.0, max_output_tokens=2200)
     if isinstance(parsed, dict) and parsed.get("overall_impression"):
         pq_raw = parsed.get("per_question")
         merged_pq: list[dict[str, Any]] = []
         for idx, base_item in enumerate(fallback["per_question"]):
             ai_item = pq_raw[idx] if isinstance(pq_raw, list) and idx < len(pq_raw) and isinstance(pq_raw[idx], dict) else {}
+            full_answer = f"{base_item['answer_text']} {base_item.get('followup_answer') or ''}"
+            ai_issues = _clean_issues(ai_item.get("issues"), full_answer, limit=3)
             merged_pq.append(
                 {
                     **base_item,
                     "tags": [str(x).strip() for x in (ai_item.get("tags") or base_item["tags"])[:3] if str(x).strip()],
-                    "what_worked": str(ai_item.get("what_worked") or base_item["what_worked"]).strip(),
+                    "issues": ai_issues or base_item["issues"],
                     "what_was_missing": str(ai_item.get("what_was_missing") or base_item["what_was_missing"]).strip(),
                     "stronger_rewrite": str(
                         ai_item["stronger_rewrite"]
@@ -596,10 +772,14 @@ def build_full_debrief(
                     ).strip(),
                 }
             )
+        priorities = [str(p).strip() for p in (parsed.get("priorities") or [])[:3] if str(p).strip()]
+        # Measured filler habit always leads, unless the model already named that exact word.
+        if filler_p and not any(re.search(rf"{re.escape(filler_p[0])}", p, re.I) for p in priorities):
+            priorities = [filler_p[1]] + priorities
         return {
             "overall_impression": str(parsed["overall_impression"]).strip(),
             "strengths": [str(s).strip() for s in (parsed.get("strengths") or fallback["strengths"])[:2] if str(s).strip()],
-            "priorities": [str(p).strip() for p in (parsed.get("priorities") or fallback["priorities"])[:2] if str(p).strip()],
+            "priorities": priorities[:3] or fallback["priorities"],
             "per_question": merged_pq,
         }
 

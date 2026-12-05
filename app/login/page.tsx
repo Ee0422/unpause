@@ -11,7 +11,7 @@ export default function Login() {
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
-    router.push("/practice");
+    router.push("/dashboard");
   };
 
   return (

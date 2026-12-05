@@ -32,14 +32,14 @@ def _load_static_premade_lines() -> tuple[str, ...]:
     except Exception:
         lines.extend(
             [
-                "Take a breath and continue.",
-                "Cut back on filler words.",
-                "Pause briefly instead of repeating.",
-                "Slow down slightly.",
-                "Pick up your pace slightly.",
-                "Keep your voice volume steady.",
-                "Keep your tone steady.",
-                "Articulate each key point clearly.",
+                "Keep going. What happened next?",
+                "Drop the fillers. Pause silently instead.",
+                "Say it once, then move on.",
+                "Slow down. Let each point land.",
+                "Pick up the pace a little.",
+                "Keep your voice up to the end.",
+                "Steady your voice.",
+                "Say each key word clearly.",
             ]
         )
     lines.append(TEST_VOICE_LINE)

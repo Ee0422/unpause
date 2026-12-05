@@ -740,6 +740,11 @@ class CoachSession:
             "fillers_count": audio_slice["fillers_count"],
             "longest_pause_ms": audio_slice["longest_pause_ms"],
             "eye_contact_pct": eye_pct,
+            # Quotable evidence so feedback can point at the exact moment, not just a count.
+            "filler_breakdown": audio_slice.get("filler_breakdown") or {},
+            "filler_example": audio_slice.get("filler_example") or "",
+            "pause_before": audio_slice.get("pause_before") or "",
+            "pause_after": audio_slice.get("pause_after") or "",
         }
         fb = evaluate_answer_fast(
             question=q_text,

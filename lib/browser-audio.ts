@@ -84,8 +84,19 @@ export class BrowserMicStreamer {
     }
   }
 
+  private listening = false;
+
+  /**
+   * Open or close the floor. While closed (interviewer asking, feedback, between turns),
+   * silence is streamed instead of mic audio so the backend clock keeps ticking but
+   * nothing the candidate says counts toward an answer.
+   */
+  setListening(next: boolean) {
+    this.listening = next;
+  }
+
   private isGated(): boolean {
-    return this.ttsPlaying || Date.now() < this.tailUntilMs;
+    return !this.listening || this.ttsPlaying || Date.now() < this.tailUntilMs;
   }
 
   async start(opts: {
@@ -183,6 +194,7 @@ export class BrowserMicStreamer {
   stop() {
     this.active = false;
     this.ttsPlaying = false;
+    this.listening = false;
     this.pending = [];
     this.onLevel?.(0);
     try {
@@ -218,6 +230,7 @@ export class UnifiedSpeechPlayer {
   private abortCtrl: AbortController | null = null;
   private playSeq = 0;
   private playing = false;
+  private settleCurrent: (() => void) | null = null;
   private onPlayingChange?: (playing: boolean) => void;
 
   constructor(onPlayingChange?: (playing: boolean) => void) {
@@ -265,6 +278,10 @@ export class UnifiedSpeechPlayer {
 
   stop() {
     this.playSeq += 1;
+    // Settle any in-flight speak() promise so callers awaiting it are never left hanging.
+    const settle = this.settleCurrent;
+    this.settleCurrent = null;
+    settle?.();
     if (this.abortCtrl) {
       try {
         this.abortCtrl.abort();
@@ -390,9 +407,14 @@ export class UnifiedSpeechPlayer {
 
         await new Promise<void>((resolve) => {
           let done = false;
+          this.settleCurrent = () => {
+            done = true;
+            resolve();
+          };
           const cleanup = () => {
             if (done) return;
             done = true;
+            this.settleCurrent = null;
             audio.onended = null;
             audio.onerror = null;
             if (this.currentUrl === url) {

@@ -26,8 +26,8 @@ export async function Greeting({ searchParams }: { searchParams: Promise<{ name?
           baseline, and then the real questions begin, at your own pace.
         </p>
         <div className="button-row" style={{ justifyContent: "center" }}>
-          <Link href="/practice" className="btn btn-solid">
-            Enter the practice room
+          <Link href="/dashboard" className="btn btn-solid">
+            Open your dashboard
           </Link>
           <Link href="/how-it-works" className="btn btn-ghost">
             How the loop works

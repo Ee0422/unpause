@@ -33,6 +33,7 @@ try:
         ChunkedEnglishSTT,
         DEFAULT_WHISPER_MODEL,
         VERBATIM_INITIAL_PROMPT,
+        merge_repetition_sightings,
     )
     from audio.feedback.echo_gate import HalfDuplexEchoGate
     from audio.feedback.policy import CoachingPolicy
@@ -43,7 +44,8 @@ try:
 except Exception as exc:  # pragma: no cover - surfaced via is_available()
     AUDIO_IMPORTS_OK = False
     _AUDIO_IMPORT_ERR = str(exc)
-    VERBATIM_INITIAL_PROMPT = "Um, uh, er, ah, hmm."
+    VERBATIM_INITIAL_PROMPT = "Um, uh, ehm, er, ah, hmm."
+    merge_repetition_sightings = None  # type: ignore[assignment]
     CoachingPolicy = object  # type: ignore[assignment,misc]
 
 from tts_engine import DEFAULT_VOICE_ID, get_tts_engine  # noqa: E402
@@ -111,7 +113,7 @@ def build_domain_initial_prompt(
     max_chars: int = 260,
 ) -> str:
     """Keep verbatim hesitation prompt while priming Whisper with domain terms."""
-    base = VERBATIM_INITIAL_PROMPT if AUDIO_IMPORTS_OK else "Um, uh, er, ah, hmm."
+    base = VERBATIM_INITIAL_PROMPT if AUDIO_IMPORTS_OK else "Um, uh, ehm, er, ah, hmm."
     sources = [role or "", question or "", (resume_text or "")[:1400]]
     seen: set[str] = set()
     collected: list[str] = []
@@ -803,6 +805,13 @@ class AudioSessionRunner:
         answer_text = " ".join(w.word for w in words).strip()
         wc = len(words)
         disfluencies = detect_disfluencies(words, utterance_start_ms=words[0].start_ms if words else start_ms)
+        # Repetitions Whisper heard in one pass but "tidied away" in the stitched transcript.
+        sightings = [
+            h for h in getattr(pipeline.stt, "repetition_sightings", ())
+            if int(h.t_ms) >= int(start_ms) and int(h.t_ms) <= word_end_bound
+        ]
+        if sightings and merge_repetition_sightings is not None:
+            disfluencies = merge_repetition_sightings(disfluencies, sightings)
         fillers_count = len(disfluencies)
 
         dur_s = max(1.0, (now_ms - int(start_ms)) / 1000.0)
@@ -815,6 +824,8 @@ class AudioSessionRunner:
         ]
         longest_pause_ms = max(pauses, default=0)
 
+        details = _turn_evidence(words, disfluencies, getattr(pipeline.extractor, "pauses", ()), int(start_ms), now_ms)
+
         return {
             "answer_text": answer_text,
             "word_count": wc,
@@ -823,6 +834,7 @@ class AudioSessionRunner:
             "longest_pause_ms": longest_pause_ms,
             "start_ms": int(start_ms),
             "end_ms": now_ms,
+            **details,
         }
 
     def poll(self) -> dict[str, Any]:
@@ -922,3 +934,57 @@ class AudioSessionRunner:
             "word_count": snap["transcript"]["word_count"],
             "transcript_path": transcript_path_str,
         }
+
+
+def _turn_evidence(
+    words: list[Any],
+    disfluencies: Any,
+    all_pauses: Any,
+    start_ms: int,
+    end_ms: int,
+) -> dict[str, Any]:
+    """Concrete evidence for feedback: which fillers, where they fell, and what surrounded the longest pause.
+
+    Feedback that quotes the candidate ("…we ehm built the ehm…") is actionable; a count alone is not.
+    """
+    counts: dict[str, int] = {}
+    for d in disfluencies:
+        if d.kind in ("filler", "contextual_so"):
+            key = str(d.text).lower()
+            counts[key] = counts.get(key, 0) + 1
+    filler_breakdown = dict(sorted(counts.items(), key=lambda kv: -kv[1]))
+
+    # The 6-word window around the densest cluster of fillers, with fillers wrapped in [brackets].
+    filler_idx = {
+        i
+        for i, w in enumerate(words)
+        for d in disfluencies
+        if d.kind in ("filler", "contextual_so") and int(w.start_ms) >= int(d.t_ms) and int(w.end_ms) <= int(d.end_ms)
+    }
+    filler_example = ""
+    if filler_idx:
+        best_i, best_n = 0, -1
+        for i in range(len(words)):
+            n = sum(1 for j in range(i, min(len(words), i + 8)) if j in filler_idx)
+            if n > best_n:
+                best_i, best_n = i, n
+        lo, hi = best_i, min(len(words), best_i + 8)
+        parts = [f"[{words[j].word.strip()}]" if j in filler_idx else words[j].word.strip() for j in range(lo, hi)]
+        filler_example = ("…" if lo > 0 else "") + " ".join(parts) + ("…" if hi < len(words) else "")
+
+    # Words right before and after the longest silence inside this answer.
+    pause_before, pause_after = "", ""
+    in_turn = [p for p in all_pauses if int(p.start_ms) >= start_ms and int(p.end_ms) <= end_ms]
+    if in_turn and words:
+        longest = max(in_turn, key=lambda p: int(p.duration_ms))
+        if int(longest.duration_ms) >= 1500:
+            before = [w.word.strip() for w in words if int(w.end_ms) <= int(longest.start_ms)][-5:]
+            after = [w.word.strip() for w in words if int(w.start_ms) >= int(longest.end_ms)][:4]
+            pause_before, pause_after = " ".join(before), " ".join(after)
+
+    return {
+        "filler_breakdown": filler_breakdown,
+        "filler_example": filler_example,
+        "pause_before": pause_before,
+        "pause_after": pause_after,
+    }

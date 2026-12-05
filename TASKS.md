@@ -22,7 +22,7 @@
 |---|---|---|
 | Practice Room (`/practice`) | Working end-to-end (browser mic + cam + Kokoro TTS + Gemini Q&A) | History lives only in browser `localStorage` |
 | Auth (`/login`, `/signup`) | UI-only forms (redirect without verification) | No real auth, password hashing, cookies, or Google OAuth |
-| Dashboard (`/dashboard`) | Missing route (**returns 404** when linked from landing/login/pricing) | Needs full progress, history & detail UI |
+| Dashboard & History (`/dashboard`, `/history`) | Initial UI shells built (backed by browser `localStorage`) | Needs real DB persistence, auth gating, progress charts & saved resumes |
 | Database | None (`localStorage` + per-tab memory in `video_bridge`) | Needs managed PostgreSQL + persistent storage |
 | Python Backend (`video_bridge/`) | FastAPI + Uvicorn + per-tab `X-Session-Id` + `Dockerfile` | Needs auth guard, rate limits, cloud deployment |
 | Audio / STT | Browser 192 ms PCM + `base.en` + domain prompt | Jargon glossary, `small.en`/cloud STT option, speaker echo tuning |
@@ -59,9 +59,9 @@ Currently [app/login/page.tsx](app/login/page.tsx) and [app/signup/page.tsx](app
 - [ ] **Update navbar ([components/chrome.tsx](components/chrome.tsx)):** show user avatar/account menu + Log out when signed in instead of static Login / Sign up links.
 
 ### 3. Dashboard & Detailed Analytics (`/dashboard`)
-Multiple links across [app/page.tsx](app/page.tsx), [app/login/page.tsx](app/login/page.tsx), and [app/pricing/page.tsx](app/pricing/page.tsx) link to `/dashboard`, which does not exist yet.
-- [ ] **Create `app/dashboard/page.tsx`:** overview landing screen for returning users with quick-start ("New 1-on-1 interview", "Continue last role") + summary KPIs.
-- [ ] **Build Session History & Filters:** searchable/filterable table/cards of past interviews (date, role, duration, score summary, mode).
+Initial `/dashboard` ([app/(studio)/dashboard/page.tsx](app/(studio)/dashboard/page.tsx)) and `/history` ([app/(studio)/history/page.tsx](app/(studio)/history/page.tsx)) UI shells are now implemented on top of browser `localStorage`, but still need database persistence, auth protection, and deeper analytics.
+- [x] **Create studio overview & history shells (`app/(studio)/dashboard/page.tsx`, `app/(studio)/history/page.tsx`):** quick-start cards, summary metrics, and local debrief review (`components/debrief-view.tsx`).
+- [ ] **Connect Dashboard & History to PostgreSQL + Filters:** replace `localStorage` with server-backed sessions, plus search/filter by role, date, mode, and score.
 - [ ] **Build Session Detail View (`app/dashboard/[id]/page.tsx`):**
   - Overall hiring-manager debrief (`overall_impression`, strengths, focus next time).
   - Audio breakdown (Fluency, Pace, Steadiness, Clarity scores + WPM, filler breakdown, pause stats).
@@ -110,8 +110,8 @@ Several pages and docs still reflect early hackathon templates and contradict ho
 - [ ] **Rewrite Root [README.md](README.md):**
   - Current README still says *"Setup instructions will be finalised during the hackathon"*, tells users `cd app` (Next.js now lives at repo root!), omits Git LFS (`git lfs pull`), `video_bridge/`, browser audio streaming, Kokoro TTS, and Docker deployment.
   - Consolidate clear repo architecture (`audio/`, `video/`, `ai/`, `stt/`, `video_bridge/`, `app/`), local setup, and deployment docs.
-- [ ] **Fix Dead & Placeholder Links Across Website:**
-  - Fix `/dashboard` links in [app/page.tsx](app/page.tsx), [app/login/page.tsx](app/login/page.tsx), and [app/pricing/page.tsx](app/pricing/page.tsx) once `/dashboard` exists (or route guest CTA to `/practice` and logged-in CTA to `/dashboard`).
+- [ ] **Audit Guest vs Signed-In Navigation Links Across Website:**
+  - Once real auth exists, route guest CTAs in [app/page.tsx](app/page.tsx), [app/login/page.tsx](app/login/page.tsx), and [app/pricing/page.tsx](app/pricing/page.tsx) cleanly between `/practice` and authenticated `/dashboard`.
 - [ ] **Update Pricing Page ([app/pricing/page.tsx](app/pricing/page.tsx)):** currently claims *"Free in full, forever during the hackathon"*. Decide final public tiers (e.g., Free local/limited tier vs Pro hosted tier or open-source framing) and update copy cleanly.
 - [ ] **Update Privacy Page ([app/privacy/page.tsx](app/privacy/page.tsx)):** accurately document what runs locally vs what leaves to cloud APIs (Gemini LLM, hosted backend if deployed, Google OAuth data, deletion policy, no raw video/audio stored permanently if ephemeral).
 - [ ] **Update How It Works ([app/how-it-works/page.tsx](app/how-it-works/page.tsx)) & About ([app/about/page.tsx](app/about/page.tsx)):** align copy with the 1-on-1 adaptive interviewer experience (tailored questions, real-time spoken feedback, follow-ups, hiring-manager debrief with rewrites).
@@ -130,7 +130,8 @@ Several pages and docs still reflect early hackathon templates and contradict ho
 
 ## Already Completed in Current Prototype (`feat/web-video-integration`)
 
-- [x] Isolated `video_bridge/` FastAPI + Uvicorn backend preserving `audio/`, `video/`, `ai/`, and `stt/` untouched.
+- [x] Isolated `video_bridge/` FastAPI + Uvicorn backend plus repetition-burst interruption support & unit tests in `audio/`.
+- [x] Studio layout (`app/(studio)/layout.tsx`), `/dashboard`, and `/history` UI shells with shared debrief viewer (`components/debrief-view.tsx`).
 - [x] Multi-session isolation (`X-Session-Id` + 30-min idle TTL) sharing singleton MediaPipe, DeepFashion2, Whisper, and Kokoro models.
 - [x] Browser mic streaming (`BrowserAudioSource`, 192 ms anti-aliased 16 kHz PCM) & Next.js `/api/video-coach/[action]` proxy compatible with Next.js 16.5 `cacheComponents`.
 - [x] Unified browser-played Kokoro-ONNX (`kokoro-v1.0.fp16.onnx`) TTS with curated Settings presets (`Claire · Warm` default) + disk-cached premade cues + gesture-unlocked `<audio>` playback + browser fallback.

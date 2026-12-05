@@ -152,7 +152,7 @@ export default function Pricing() {
             ))}
           </div>
           <div className="button-row">
-            <Link href="/signup" className="btn btn-solid">
+            <Link href="/dashboard" className="btn btn-solid">
               Start practising — free
             </Link>
           </div>

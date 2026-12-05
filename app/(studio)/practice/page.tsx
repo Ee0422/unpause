@@ -2,10 +2,18 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
-import VideoCoachCamera, {
-  type PracticePhase,
-  type VideoInterviewerReview,
-} from "@/components/video-coach-camera";
+import VideoCoachCamera, { type PracticePhase } from "@/components/video-coach-camera";
+import DebriefView, { FeedbackIssues } from "@/components/debrief-view";
+import {
+  MAX_SAVED_DEBRIEFS,
+  ROOM_PHASE_EVENT,
+  fmtDateLabel,
+  loadHistory,
+  persistHistory,
+  type FeedbackIssue,
+  type SavedDebrief,
+  type SessionSummary,
+} from "@/lib/debriefs";
 import {
   BrowserMicStreamer,
   DEFAULT_VOICE_ID,
@@ -15,7 +23,7 @@ import {
 } from "@/lib/browser-audio";
 
 type InterviewMode = "adaptive" | "free";
-type TurnStage = "answering" | "evaluating" | "feedback";
+type TurnStage = "asking" | "answering" | "evaluating" | "feedback";
 type CueTiming = "natural" | "immediate";
 
 interface BrowserMicDevice {
@@ -69,6 +77,7 @@ interface AudioStateResponse {
 interface TurnFeedback {
   no_speech?: boolean;
   headline: string;
+  issues?: FeedbackIssue[];
   what_worked: string;
   to_sharpen: string;
   followup_question: string;
@@ -82,52 +91,15 @@ interface TurnDelivery {
   eye_contact_pct: number | null;
 }
 
-interface DebriefQuestionItem {
-  question: string;
-  answer_text: string;
-  followup_question: string;
-  followup_answer: string;
-  tags: string[];
-  what_worked: string;
-  what_was_missing: string;
-  stronger_rewrite: string;
-}
-
-interface InterviewDebrief {
-  overall_impression: string;
-  strengths: string[];
-  priorities: string[];
-  per_question: DebriefQuestionItem[];
-}
-
-interface SessionSummary {
-  debrief: InterviewDebrief | null;
-  audio: {
-    session_score?: {
-      overall_score_0_100: number;
-      fluency_score_0_100: number;
-      pace_score_0_100: number;
-      steadiness_score_0_100: number;
-      clarity_score_0_100: number;
-    } | null;
-    transcript_text?: string;
-    word_count?: number;
-  } | null;
-  review: VideoInterviewerReview | null;
-}
-
-interface SavedDebrief {
-  id: string;
-  createdAt: string;
-  role: string;
-  summary: SessionSummary;
-}
-
 const SESSION_STORAGE_KEY = "unpause_session_id";
 const VOICE_STORAGE_KEY = "unpause_voice_id";
 const CUE_TIMING_STORAGE_KEY = "unpause_cue_timing";
-const HISTORY_STORAGE_KEY = "unpause_debrief_history_v1";
-const MAX_SAVED_DEBRIEFS = 10;
+
+const ROOM_STEPS: { phase: PracticePhase; label: string }[] = [
+  { phase: "setup", label: "Set up" },
+  { phase: "live", label: "Interview" },
+  { phase: "review", label: "Debrief" },
+];
 
 const fallbackQuestions = [
   "Tell me about a project you led or built — what actually changed because of your work?",
@@ -139,40 +111,6 @@ function fmt(s: number) {
   const m = Math.floor(s / 60);
   const r = s % 60;
   return `${m}:${r.toString().padStart(2, "0")}`;
-}
-
-function fmtDateLabel(iso: string) {
-  try {
-    return new Date(iso).toLocaleString(undefined, {
-      month: "short",
-      day: "numeric",
-      hour: "numeric",
-      minute: "2-digit",
-    });
-  } catch {
-    return "Recent";
-  }
-}
-
-function loadHistory(): SavedDebrief[] {
-  if (typeof window === "undefined") return [];
-  try {
-    const raw = window.localStorage.getItem(HISTORY_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
-
-function persistHistory(items: SavedDebrief[]) {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(items.slice(0, MAX_SAVED_DEBRIEFS)));
-  } catch {
-    // Ignore quota errors cleanly.
-  }
 }
 
 export default function PracticeRoom() {
@@ -214,7 +152,6 @@ export default function PracticeRoom() {
   const [audioState, setAudioState] = useState<AudioStateResponse | null>(null);
   const [summary, setSummary] = useState<SessionSummary | null>(null);
   const [savedDebriefs, setSavedDebriefs] = useState<SavedDebrief[]>([]);
-  const [historyOpen, setHistoryOpen] = useState(false);
   const [activeSavedId, setActiveSavedId] = useState<string | null>(null);
 
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -224,6 +161,9 @@ export default function PracticeRoom() {
   const micRef = useRef<BrowserMicStreamer | null>(null);
   const playerRef = useRef<UnifiedSpeechPlayer | null>(null);
   const lastSpokenCueIdRef = useRef(0);
+  // Bumped whenever a turn starts or the session ends, so a question that is still
+  // being spoken never opens the floor for a turn that has already been abandoned.
+  const turnTokenRef = useRef(0);
 
   phaseRef.current = phase;
   sessionIdRef.current = sessionId;
@@ -345,6 +285,17 @@ export default function PracticeRoom() {
     };
   }, [checkBridge, refreshBrowserMics, stopTimer]);
 
+  // Let the site header know whether an interview is live, so its button can end
+  // the session properly (with a debrief) instead of silently leaving.
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent(ROOM_PHASE_EVENT, { detail: phase }));
+  }, [phase]);
+  useEffect(() => {
+    return () => {
+      window.dispatchEvent(new CustomEvent(ROOM_PHASE_EVENT, { detail: "setup" }));
+    };
+  }, []);
+
   useEffect(() => {
     if (bridgeStatus !== "offline") return;
     const id = setInterval(() => {
@@ -449,12 +400,25 @@ export default function PracticeRoom() {
 
   const beginTurn = useCallback(
     async (question: string, followupFlag: boolean, idx: number) => {
+      const token = ++turnTokenRef.current;
       setActiveQuestion(question);
       setIsFollowup(followupFlag);
       setTurnFeedback(null);
       setTurnDelivery(null);
-      setTurnStage("answering");
-      startTimer();
+      stopTimer();
+      setSeconds(0);
+      micRef.current?.setListening(false);
+
+      // 1. Interviewer asks. The mic stays closed until the question has been spoken.
+      if (mode === "adaptive" && interviewerVoice && question.trim()) {
+        setTurnStage("asking");
+        await playerRef.current?.speak(question, voiceIdRef.current, sessionIdRef.current, {
+          interrupt: true,
+        });
+        if (token !== turnTokenRef.current || phaseRef.current !== "live") return;
+      }
+
+      // 2. Floor opens: the answer window starts now, not before the question.
       await fetch("/api/video-coach/turn-start", {
         method: "POST",
         headers: {
@@ -473,11 +437,12 @@ export default function PracticeRoom() {
                 : `Question ${idx + 1}`,
         }),
       }).catch(() => {});
-      if (mode === "adaptive") {
-        speakPrompt(question);
-      }
+      if (token !== turnTokenRef.current || phaseRef.current !== "live") return;
+      micRef.current?.setListening(true);
+      setTurnStage("answering");
+      startTimer();
     },
-    [mode, startTimer, speakPrompt]
+    [mode, interviewerVoice, startTimer, stopTimer]
   );
 
   const beginInterview = async () => {
@@ -572,6 +537,7 @@ export default function PracticeRoom() {
 
       setQuestions(plannedQuestions);
       setQIndex(0);
+      phaseRef.current = "live";
       setPhase("live");
       const firstQ =
         mode === "free"
@@ -579,7 +545,8 @@ export default function PracticeRoom() {
             ? `Walk me through your experience or pitch for ${role.trim()}.`
             : "Speak freely as if answering an interviewer — share your background or a recent project."
           : plannedQuestions[0];
-      await beginTurn(firstQ, false, 0);
+      // Not awaited: the first question is spoken while the room is already live.
+      void beginTurn(firstQ, false, 0);
     } catch {
       micRef.current?.stop();
       setStartError("Could not start the interview right now.");
@@ -590,6 +557,8 @@ export default function PracticeRoom() {
 
   const doneAnswering = async () => {
     if (turnStage !== "answering") return;
+    turnTokenRef.current += 1;
+    micRef.current?.setListening(false);
     stopTimer();
     playerRef.current?.stop();
     playerRef.current?.unlock();
@@ -631,6 +600,7 @@ export default function PracticeRoom() {
 
   const finishAndDebrief = useCallback(async () => {
     if (finishing || phaseRef.current !== "live") return;
+    turnTokenRef.current += 1;
     stopTimer();
     playerRef.current?.stop();
     micRef.current?.stop();
@@ -678,20 +648,8 @@ export default function PracticeRoom() {
     return () => window.removeEventListener("unpause:end-session", onEnd);
   }, [finishAndDebrief]);
 
-  const openSavedDebrief = (item: SavedDebrief) => {
-    setSummary(item.summary);
-    setActiveSavedId(item.id);
-    setHistoryOpen(false);
-    setPhase("review");
-  };
-
-  const clearHistory = () => {
-    setSavedDebriefs([]);
-    setHistoryOpen(false);
-    persistHistory([]);
-  };
-
   const resetRoom = () => {
+    turnTokenRef.current += 1;
     stopTimer();
     playerRef.current?.stop();
     micRef.current?.stop();
@@ -722,11 +680,10 @@ export default function PracticeRoom() {
   const metrics = audioState?.metrics;
   const whisperCue = audioState?.latest_alert;
   const ttsActive = interviewerSpeaking || Boolean(mic?.gated_tts);
+  const voiceLabel = voicePresets.find((v) => v.id === voiceId)?.label ?? "";
+  const interviewerName =
+    voiceId === "device" || !voiceLabel ? "Your interviewer" : voiceLabel.split("·")[0].trim();
 
-  const finalScore = summary?.audio?.session_score;
-  const finalDebrief = summary?.debrief;
-  const finalVideo = summary?.review;
-  const finalTranscript = summary?.audio?.transcript_text || audioState?.transcript?.text || "";
   const activeSavedEntry = savedDebriefs.find((d) => d.id === activeSavedId);
 
   return (
@@ -739,6 +696,8 @@ export default function PracticeRoom() {
           segmentLabel={segmentLabel}
           enabled={cameraEnabled}
           interviewerSpeaking={ttsActive}
+          interviewerName={interviewerName}
+          candidateTurn={phase === "live" && turnStage === "answering" && !ttsActive}
           bridgeStatus={bridgeStatus}
           onBridgeOffline={() => setBridgeStatus("offline")}
           onRetryBridge={checkBridge}
@@ -776,16 +735,39 @@ export default function PracticeRoom() {
 
       {/* Right column: focused 1-on-1 conversation stage */}
       <div className="room-main-col">
+        <div className="room-main-inner">
+        <ol className="st-steps" aria-label="Interview progress">
+          {ROOM_STEPS.map((step, i) => {
+            const current = ROOM_STEPS.findIndex((x) => x.phase === phase);
+            const state = i < current ? "done" : i === current ? "current" : "todo";
+            return (
+              <li
+                key={step.phase}
+                className={`st-step st-step-${state}`}
+                aria-current={state === "current" ? "step" : undefined}
+              >
+                <span className="st-step-num">{i + 1}</span>
+                {step.label}
+              </li>
+            );
+          })}
+        </ol>
+
         {phase === "setup" && (
           <div className="room-stage room-stage-plain">
-            <span className="room-clock">Practice room</span>
             <h1 className="room-h1">
               Your <em>interview</em> room.
             </h1>
             <p className="lede">
-              Answer out loud. Hear your interviewer react right after each answer, get a real
-              follow-up, and keep a written debrief at the end.
+              A spoken 1-on-1 mock interview with feedback after every answer.
             </p>
+
+            <ol className="st-howto">
+              <li>The interviewer asks a question out loud. Wait for them to finish.</li>
+              <li>When you see <strong>Your turn</strong>, answer out loud.</li>
+              <li>Press <strong>Done answering</strong> for quick feedback and a follow-up.</li>
+              <li>After the last question, read your full debrief.</li>
+            </ol>
 
             <div className="field" style={{ maxWidth: 460 }}>
               <label htmlFor="role-input">What are you interviewing for?</label>
@@ -992,42 +974,12 @@ export default function PracticeRoom() {
             )}
 
             {savedDebriefs.length > 0 && (
-              <div className="st-history-box">
-                <div className="st-history-bar">
-                  <button
-                    type="button"
-                    className="st-text-btn"
-                    onClick={() => openSavedDebrief(savedDebriefs[0])}
-                  >
-                    Last debrief · {savedDebriefs[0].role} ({fmtDateLabel(savedDebriefs[0].createdAt)})
-                  </button>
-                  {savedDebriefs.length > 1 && (
-                    <button
-                      type="button"
-                      className="st-text-btn"
-                      onClick={() => setHistoryOpen((v) => !v)}
-                    >
-                      {historyOpen ? "Hide history" : `Past debriefs (${savedDebriefs.length})`}
-                    </button>
-                  )}
-                </div>
-
-                {historyOpen && (
-                  <div className="st-history-list">
-                    {savedDebriefs.map((item) => (
-                      <button
-                        key={item.id}
-                        type="button"
-                        className="st-history-item"
-                        onClick={() => openSavedDebrief(item)}
-                      >
-                        <strong>{item.role}</strong>
-                        <span>{fmtDateLabel(item.createdAt)}</span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
+              <p className="small-print" style={{ marginTop: 22 }}>
+                Last session: {savedDebriefs[0].role} · {fmtDateLabel(savedDebriefs[0].createdAt)} ·{" "}
+                <Link href="/history" className="st-text-btn">
+                  See past debriefs
+                </Link>
+              </p>
             )}
           </div>
         )}
@@ -1046,7 +998,7 @@ export default function PracticeRoom() {
               </span>
 
               <div className="st-turn-links">
-                {interviewerSpeaking && (
+                {interviewerSpeaking && turnStage !== "asking" && (
                   <button
                     type="button"
                     className="st-text-btn"
@@ -1055,7 +1007,7 @@ export default function PracticeRoom() {
                     Skip voice
                   </button>
                 )}
-                {interviewerVoice && mode === "adaptive" && (
+                {interviewerVoice && mode === "adaptive" && turnStage === "answering" && (
                   <button
                     type="button"
                     className="st-text-btn"
@@ -1070,7 +1022,7 @@ export default function PracticeRoom() {
                   onClick={finishAndDebrief}
                   disabled={finishing}
                 >
-                  {finishing ? "Wrapping up…" : "End"}
+                  {finishing ? "Wrapping up…" : "End & debrief"}
                 </button>
               </div>
             </div>
@@ -1079,14 +1031,33 @@ export default function PracticeRoom() {
               {activeQuestion}
             </p>
 
+            {turnStage === "asking" && (
+              <>
+                <p className="st-listening-line st-turn-cue st-turn-cue-wait">
+                  <span className="st-turn-dot" aria-hidden="true" />
+                  Interviewer is asking — your mic opens when they finish.
+                </p>
+                <div className="button-row">
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    onClick={() => playerRef.current?.stop()}
+                  >
+                    Skip — I&apos;m ready to answer
+                  </button>
+                </div>
+              </>
+            )}
+
             {turnStage === "answering" && (
               <>
-                <p className="st-listening-line">
+                <p className={`st-listening-line st-turn-cue${ttsActive ? " st-turn-cue-wait" : " st-turn-cue-go"}`}>
+                  <span className="st-turn-dot" aria-hidden="true" />
                   {ttsActive
-                    ? "Interviewer is speaking…"
+                    ? "Interviewer is speaking — hold on…"
                     : mic?.is_speech
                       ? "Listening — take your time."
-                      : "Ready when you are."}
+                      : "Your turn — answer out loud, then press Done."}
                   {!ttsActive && (
                     <span className="st-mic-meter" aria-hidden="true">
                       <span className="st-mic-track">
@@ -1145,14 +1116,13 @@ export default function PracticeRoom() {
                   )}
                 </div>
 
-                <div className="st-feedback-points">
-                  <p>
-                    <span className="st-tag ok">What worked</span> {turnFeedback.what_worked}
-                  </p>
-                  <p>
-                    <span className="st-tag fix">To sharpen</span> {turnFeedback.to_sharpen}
-                  </p>
-                </div>
+                <FeedbackIssues
+                  issues={
+                    turnFeedback.issues && turnFeedback.issues.length > 0
+                      ? turnFeedback.issues
+                      : [{ quote: "", problem: "", fix: turnFeedback.to_sharpen }]
+                  }
+                />
 
                 {!isFollowup && turnFeedback.followup_question && (
                   <div className="followup-card" style={{ marginTop: 14, padding: "14px 18px" }}>
@@ -1252,190 +1222,28 @@ export default function PracticeRoom() {
                 Interview debrief
                 {activeSavedEntry ? ` · ${fmtDateLabel(activeSavedEntry.createdAt)}` : ""}
               </span>
-              {savedDebriefs.length > 0 && (
-                <div className="st-turn-links">
-                  {savedDebriefs.length > 1 && (
-                    <button
-                      type="button"
-                      className="st-text-btn"
-                      onClick={() => setHistoryOpen((v) => !v)}
-                    >
-                      {historyOpen ? "Close history" : `Past sessions (${savedDebriefs.length})`}
-                    </button>
-                  )}
-                  <button type="button" className="st-text-btn" onClick={clearHistory}>
-                    Clear history
-                  </button>
-                </div>
-              )}
+              <Link href="/history" className="st-text-btn">
+                All past debriefs
+              </Link>
             </div>
-
-            {historyOpen && savedDebriefs.length > 1 && (
-              <div className="st-history-list" style={{ marginBottom: 16 }}>
-                {savedDebriefs.map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    className="st-history-item"
-                    onClick={() => openSavedDebrief(item)}
-                  >
-                    <strong>{item.role}</strong>
-                    <span>{fmtDateLabel(item.createdAt)}</span>
-                  </button>
-                ))}
-              </div>
-            )}
 
             <h1 className="room-h1">
               How it <em>landed.</em>
             </h1>
 
-            <div className="vc-review" style={{ marginTop: 16 }}>
-              <p className="vc-review-lead">
-                {finalDebrief?.overall_impression ||
-                  finalVideo?.overall_impression ||
-                  "Session finished."}
-              </p>
-
-              {(finalScore || finalVideo?.stats?.eye_contact_pct !== null) && (
-                <div className="st-metric-strip">
-                  {finalScore && (
-                    <>
-                      <div>
-                        <span>Fluency</span>
-                        <strong>{Math.round(finalScore.fluency_score_0_100)}/100</strong>
-                      </div>
-                      <div>
-                        <span>Pace</span>
-                        <strong>{Math.round(finalScore.pace_score_0_100)}/100</strong>
-                      </div>
-                      <div>
-                        <span>Clarity</span>
-                        <strong>{Math.round(finalScore.clarity_score_0_100)}/100</strong>
-                      </div>
-                    </>
-                  )}
-                  {finalVideo?.stats?.eye_contact_pct !== null &&
-                    finalVideo?.stats?.eye_contact_pct !== undefined && (
-                      <div>
-                        <span>Eye contact</span>
-                        <strong>{finalVideo.stats.eye_contact_pct}%</strong>
-                      </div>
-                    )}
-                </div>
-              )}
-
-              {(finalDebrief?.strengths?.length ?? 0) > 0 && (
-                <div className="vc-review-block">
-                  <div className="vc-review-label">What worked</div>
-                  <ul className="vc-strengths">
-                    {finalDebrief!.strengths.map((s, i) => (
-                      <li key={i}>{s}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-
-              {(finalDebrief?.priorities?.length ?? 0) > 0 && (
-                <div className="vc-review-block">
-                  <div className="vc-review-label">Focus next time</div>
-                  <div className="vc-improve-list">
-                    {finalDebrief!.priorities.map((p, i) => (
-                      <div key={i} className="vc-improve-card">
-                        <p style={{ color: "var(--ink)" }}>{p}</p>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {(finalDebrief?.per_question?.length ?? 0) > 0 && (
-              <div className="st-pq-section">
-                {finalDebrief!.per_question.map((item, idx) => (
-                  <div key={idx} className="vc-review" style={{ marginTop: 14 }}>
-                    <div className="vc-summary-head">
-                      <span>Question {idx + 1}</span>
-                      <span className="small-print">{item.tags.join(" · ")}</span>
-                    </div>
-                    <p className="st-pq-title">{item.question}</p>
-
-                    <div className="st-feedback-points" style={{ marginTop: 10 }}>
-                      <p>
-                        <span className="st-tag ok">What landed</span> {item.what_worked}
-                      </p>
-                      <p>
-                        <span className="st-tag fix">What was missing</span> {item.what_was_missing}
-                      </p>
-                    </div>
-
-                    {item.stronger_rewrite && (
-                      <div className="st-rewrite-box">
-                        <div className="st-rewrite-label">How a stronger answer sounds</div>
-                        <p>{item.stronger_rewrite}</p>
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {finalVideo &&
-              (finalVideo.first_impression || finalVideo.timeline_moments.length > 0) && (
-                <div className="vc-review" style={{ marginTop: 14 }}>
-                  <div className="vc-summary-head">
-                    <span>Camera &amp; presence</span>
-                    <span className="small-print">
-                      {finalVideo.stats.composed_pct !== null
-                        ? `Composed ${finalVideo.stats.composed_pct}%`
-                        : ""}
-                    </span>
-                  </div>
-                  {finalVideo.first_impression && (
-                    <p className="vc-review-text" style={{ marginBottom: 10 }}>
-                      <strong>{finalVideo.first_impression.headline}.</strong>{" "}
-                      {finalVideo.first_impression.note}
-                    </p>
-                  )}
-                  {finalVideo.timeline_moments.length > 0 && (
-                    <div className="vc-timeline">
-                      {finalVideo.timeline_moments.slice(0, 4).map((m, idx) => (
-                        <div key={idx} className="vc-moment">
-                          <div className="vc-moment-meta">
-                            <span
-                              className={`vc-moment-dot ${m.kind === "strength" ? "ok" : "warn"}`}
-                            />
-                            <span className="vc-moment-time">{m.time_label}</span>
-                            <span className="vc-moment-seg">{m.segment}</span>
-                          </div>
-                          <div className="vc-moment-body">
-                            <strong>{m.headline}</strong>
-                            <p>{m.note}</p>
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
-
-            {finalTranscript && (
-              <details className="ac-transcript-box">
-                <summary>Read full transcript</summary>
-                <p>{finalTranscript}</p>
-              </details>
-            )}
+            <DebriefView summary={summary} fallbackTranscript={audioState?.transcript?.text || ""} />
 
             <div className="button-row">
               <button type="button" className="btn btn-solid" onClick={resetRoom}>
                 Start another interview
               </button>
-              <Link href="/" className="btn btn-ghost">
-                Leave room
+              <Link href="/dashboard" className="btn btn-ghost">
+                Back to dashboard
               </Link>
             </div>
           </div>
         )}
+        </div>
       </div>
     </div>
   );
