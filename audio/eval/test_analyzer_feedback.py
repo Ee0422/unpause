@@ -194,6 +194,30 @@ class TestStage3FeedbackPolicy(unittest.TestCase):
         self.assertEqual(ev.dimension, "pace")
         self.assertEqual(ev.reason_code, "pace_too_fast")
 
+    def test_repeated_words_interrupt_at_once_and_name_the_word(self) -> None:
+        rep = lambda t, text: DisfluencyHit(t_ms=t, end_ms=t + 300, text=text, kind="repetition", confidence=0.9)
+
+        # One natural "I, I think" never interrupts.
+        self.assertIsNone(self.policy.on_hop(self._steady_metrics(4000), repetitions=[rep(2500, "i i")]))
+        # Same hit seen again on the next hop is not double-counted.
+        self.assertIsNone(self.policy.on_hop(self._steady_metrics(6000), repetitions=[rep(2500, "i i")]))
+
+        # "we we we" (two hits) fires on the very next hop: no persistence, no minimum-speech wait.
+        ev = self.policy.on_hop(
+            self._steady_metrics(8000),
+            repetitions=[rep(2500, "i i"), rep(7000, "we we"), rep(7300, "we we")],
+        )
+        self.assertIsNotNone(ev)
+        assert ev is not None
+        self.assertEqual(ev.reason_code, "fluency_repetition_burst")
+        self.assertEqual(ev.cue_text, 'You repeated "we". Say it once, then move on.')
+
+    def test_repetitions_outside_window_do_not_add_up(self) -> None:
+        rep = lambda t, text: DisfluencyHit(t_ms=t, end_ms=t + 300, text=text, kind="repetition", confidence=0.9)
+        self.assertIsNone(self.policy.on_hop(self._steady_metrics(4000), repetitions=[rep(3000, "and then")]))
+        # 20 s later: the first one has aged out of the 15 s window.
+        self.assertIsNone(self.policy.on_hop(self._steady_metrics(24000), repetitions=[rep(23000, "was was")]))
+
     def test_three_in_30s_non_consecutive_persistence(self) -> None:
         # Isolated blips within 30s: fail at 6s, pass at 8s, fail at 14s, pass at 16s, fail at 22s -> trigger!
         self.assertIsNone(self.policy.on_hop(self._fast_metrics(6000)))

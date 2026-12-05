@@ -8,20 +8,29 @@ from typing import Sequence
 
 from audio.features.vad import PauseInterval
 from audio.feedback.tts import TTSBackend
-from audio.schemas import DimensionMetrics, DimensionName, FeedbackEvent, FeedbackSeverity
+from audio.schemas import DimensionMetrics, DimensionName, DisfluencyHit, FeedbackEvent, FeedbackSeverity
 
 PRIORITY_ORDER: tuple[DimensionName, ...] = ("fluency", "pace", "steadiness", "clarity")
 
 CUE_TEMPLATES: dict[str, tuple[DimensionName, FeedbackSeverity, str]] = {
-    "fluency_long_pause": ("fluency", "warning", "Take a breath and continue."),
-    "fluency_filler_spike": ("fluency", "warning", "Cut back on filler words."),
-    "fluency_repetition_burst": ("fluency", "warning", "Pause briefly instead of repeating."),
-    "pace_too_fast": ("pace", "warning", "Slow down slightly."),
-    "pace_too_slow": ("pace", "warning", "Pick up your pace slightly."),
-    "steadiness_volume_drop": ("steadiness", "warning", "Keep your voice volume steady."),
-    "steadiness_pitch_erratic": ("steadiness", "warning", "Keep your tone steady."),
-    "clarity_low": ("clarity", "warning", "Articulate each key point clearly."),
+    "fluency_long_pause": ("fluency", "warning", "Keep going. What happened next?"),
+    "fluency_filler_spike": ("fluency", "warning", "Drop the fillers. Pause silently instead."),
+    "fluency_repetition_burst": ("fluency", "warning", "Say it once, then move on."),
+    "pace_too_fast": ("pace", "warning", "Slow down. Let each point land."),
+    "pace_too_slow": ("pace", "warning", "Pick up the pace a little."),
+    "steadiness_volume_drop": ("steadiness", "warning", "Keep your voice up to the end."),
+    "steadiness_pitch_erratic": ("steadiness", "warning", "Steady your voice."),
+    "clarity_low": ("clarity", "warning", "Say each key word clearly."),
 }
+
+
+def repetition_cue_text(hit_text: str) -> str:
+    """Name what was repeated: "we we" -> 'You repeated "we".', "and then" -> 'You repeated "and then".'"""
+    tokens = [t for t in str(hit_text or "").split() if t]
+    if not tokens:
+        return CUE_TEMPLATES["fluency_repetition_burst"][2]
+    phrase = tokens[0] if len(set(tokens)) == 1 else " ".join(tokens)
+    return f'You repeated "{phrase}". Say it once, then move on.'
 
 
 class CoachingPolicy:
@@ -41,6 +50,9 @@ class CoachingPolicy:
         natural_gap_ms: int = 350,
         cue_ttl_ms: int = 8000,
         tail_guard_ms: int = 400,
+        repetition_burst_count: int = 2,
+        repetition_window_ms: int = 15000,
+        repetition_cooldown_ms: int = 12000,
     ) -> None:
         self.consecutive_fail_hops = int(consecutive_fail_hops)
         self.repeated_fail_count = int(repeated_fail_count)
@@ -54,6 +66,9 @@ class CoachingPolicy:
         self.natural_gap_ms = int(natural_gap_ms)
         self.cue_ttl_ms = int(cue_ttl_ms)
         self.tail_guard_ms = int(tail_guard_ms)
+        self.repetition_burst_count = int(repetition_burst_count)
+        self.repetition_window_ms = int(repetition_window_ms)
+        self.repetition_cooldown_ms = int(repetition_cooldown_ms)
         self.reset()
 
     def reset(self) -> None:
@@ -61,6 +76,9 @@ class CoachingPolicy:
         self._fail_history: dict[DimensionName, deque[int]] = {d: deque() for d in PRIORITY_ORDER}
         self._severe_pauses: list[tuple[int, int]] = []  # (start_ms, duration_ms)
         self._seen_pause_starts: set[int] = set()
+        # Repeated words are discrete events (like long pauses): (t_ms, text) of each new hit.
+        self._repetitions: list[tuple[int, str]] = []
+        self._seen_repetition_starts: set[int] = set()
         self._active_stall_triggered = False
         self._dim_cooldown_until_ms: dict[DimensionName, int] = {d: 0 for d in PRIORITY_ORDER}
         self._global_cooldown_until_ms = 0
@@ -175,9 +193,21 @@ class CoachingPolicy:
         metrics: DimensionMetrics,
         recent_pauses: Sequence[PauseInterval] = (),
         active_pause_ms: int = 0,
+        repetitions: Sequence[DisfluencyHit] = (),
     ) -> FeedbackEvent | None:
         """Evaluate anti-nag persistence and cooldowns at a 2.0 s hop."""
         t_ms = metrics.t_ms
+
+        # Register newly transcribed repetitions ("we we", "and then and then").
+        for hit in repetitions:
+            if hit.kind == "repetition" and hit.t_ms not in self._seen_repetition_starts:
+                self._seen_repetition_starts.add(hit.t_ms)
+                self._repetitions.append((hit.t_ms, hit.text))
+        rep_cutoff = t_ms - self.repetition_window_ms
+        self._repetitions = [(st, txt) for st, txt in self._repetitions if st >= rep_cutoff]
+        # Fires straight away (no persistence, no minimum speech): a stutter like "we we we" is
+        # already two hits. A single natural "I, I think" does not interrupt.
+        repetition_burst = len(self._repetitions) >= self.repetition_burst_count
 
         # Expire stale pending cue if TTL elapsed before a gap occurred.
         if self._pending is not None and (t_ms - self._pending.t_ms) > self.cue_ttl_ms:
@@ -226,7 +256,7 @@ class CoachingPolicy:
             return None
 
         eligible_map: dict[DimensionName, bool] = {
-            "fluency": pause_eligible or fluency_cont_eligible,
+            "fluency": repetition_burst or pause_eligible or fluency_cont_eligible,
             "pace": pace_eligible,
             "steadiness": steadiness_eligible,
             "clarity": clarity_eligible,
@@ -249,16 +279,27 @@ class CoachingPolicy:
             if PRIORITY_ORDER.index(self._pending.dimension) <= PRIORITY_ORDER.index(chosen_dim):
                 return None
 
-        reason_code, severity, metric_name, metric_val, thresh_val = self._select_reason(
-            dim=chosen_dim,
-            metrics=metrics,
-            pause_triggered=(chosen_dim == "fluency" and pause_eligible),
-            max_severe_pause_ms=max_pause_ms,
-        )
-        _, _, cue_text = CUE_TEMPLATES[reason_code]
+        if chosen_dim == "fluency" and repetition_burst:
+            reason_code, severity = "fluency_repetition_burst", "warning"
+            metric_name, metric_val, thresh_val = (
+                "repetition_count",
+                float(len(self._repetitions)),
+                float(self.repetition_burst_count),
+            )
+            cue_text = repetition_cue_text(self._repetitions[-1][1])
+        else:
+            reason_code, severity, metric_name, metric_val, thresh_val = self._select_reason(
+                dim=chosen_dim,
+                metrics=metrics,
+                pause_triggered=(chosen_dim == "fluency" and pause_eligible),
+                max_severe_pause_ms=max_pause_ms,
+            )
+            _, _, cue_text = CUE_TEMPLATES[reason_code]
 
         consec_count = max(1, self._consecutive[chosen_dim])
-        if chosen_dim == "fluency" and pause_eligible:
+        if chosen_dim == "fluency" and repetition_burst:
+            consec_count = max(1, len(self._repetitions))
+        elif chosen_dim == "fluency" and pause_eligible:
             consec_count = max(1, len(self._severe_pauses))
 
         candidate = FeedbackEvent(
@@ -298,12 +339,19 @@ class CoachingPolicy:
         )
 
         # Start cooldowns only upon actual delivery; clear that dimension's fail buffer.
-        self._dim_cooldown_until_ms[delivered.dimension] = start_ms + self.dimension_cooldown_ms
+        dim_cooldown = (
+            self.repetition_cooldown_ms
+            if delivered.reason_code == "fluency_repetition_burst"
+            else self.dimension_cooldown_ms
+        )
+        self._dim_cooldown_until_ms[delivered.dimension] = start_ms + dim_cooldown
         self._global_cooldown_until_ms = end_ms + self.global_cooldown_ms
         self._consecutive[delivered.dimension] = 0
         self._fail_history[delivered.dimension].clear()
         if delivered.reason_code == "fluency_long_pause":
             self._severe_pauses.clear()
+        if delivered.reason_code == "fluency_repetition_burst":
+            self._repetitions.clear()
 
         self._delivered_events.append(delivered)
         return delivered

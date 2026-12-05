@@ -112,7 +112,7 @@ To avoid noisy ratios on nearly empty windows (e.g., session start `< 4 s` or lo
 
 Why this separation is mandatory:
 1. **No masking across dimensions:** A speaker rushing at `205 WPM` with crisp pronunciation and steady volume could still score `~78/100` overall, hiding an actionable pace failure.
-2. **Actionable 1-sentence coaching:** Spoken coaching must name a concrete physical adjustment (`"Slow down slightly."`, `"Cut back on filler words."`). A composite score drop cannot tell the speaker *what* to change mid-session.
+2. **Actionable 1-sentence coaching:** Spoken coaching must name a concrete physical adjustment (`"Slow down. Let each point land."`, `"Drop the fillers. Pause silently instead."`). A composite score drop cannot tell the speaker *what* to change mid-session.
 3. **Research-grounded physical units:** Thresholds map directly to measurable English speech units (`WPM`, `fillers/min`, `pause ms`, `semitones`, `dB`), whereas `SessionScore` (`0–100`) is a weighted summary strictly for post-hop UI telemetry and session review:
 
 $$\text{SessionScore}_{0..100} = 0.30 \cdot S_{\text{fluency}} + 0.25 \cdot S_{\text{pace}} + 0.25 \cdot S_{\text{steadiness}} + 0.20 \cdot S_{\text{clarity}}$$
@@ -227,14 +227,14 @@ Because a single `1.6 s` pause remains inside the `10.0 s` sliding window for up
 ### 6.4 Concise Coaching Cue Templates (4–7 Words)
 | Reason Code | Dimension | Severity | Spoken TTS Cue |
 |---|---|---|---|
-| `fluency_long_pause` | `fluency` | `warning` / `critical` (`>=2.5s`) | `"Take a breath and continue."` |
-| `fluency_filler_spike` | `fluency` | `warning` | `"Cut back on filler words."` |
-| `fluency_repetition_burst` | `fluency` | `warning` | `"Pause briefly instead of repeating."` |
-| `pace_too_fast` | `pace` | `warning` | `"Slow down slightly."` |
-| `pace_too_slow` | `pace` | `warning` | `"Pick up your pace slightly."` |
-| `steadiness_volume_drop` | `steadiness` | `warning` | `"Keep your voice volume steady."` |
-| `steadiness_pitch_erratic` | `steadiness` | `warning` | `"Keep your tone steady."` |
-| `clarity_low` | `clarity` | `warning` | `"Articulate each key point clearly."` |
+| `fluency_long_pause` | `fluency` | `warning` / `critical` (`>=2.5s`) | `"Keep going. What happened next?"` |
+| `fluency_filler_spike` | `fluency` | `warning` | `"Drop the fillers. Pause silently instead."` |
+| `fluency_repetition_burst` | `fluency` | `warning` | `"Say it once, then move on."` |
+| `pace_too_fast` | `pace` | `warning` | `"Slow down. Let each point land."` |
+| `pace_too_slow` | `pace` | `warning` | `"Pick up the pace a little."` |
+| `steadiness_volume_drop` | `steadiness` | `warning` | `"Keep your voice up to the end."` |
+| `steadiness_pitch_erratic` | `steadiness` | `warning` | `"Steady your voice."` |
+| `clarity_low` | `clarity` | `warning` | `"Say each key word clearly."` |
 
 ### 6.5 Natural-Gap Delivery & Half-Duplex Echo Isolation
 1. **Natural-Gap Gate:** When a `FeedbackEvent` fires, it enters a 1-slot pending queue (`max_ttl_ms = 8,000`). TTS starts playback only once Stage 1A VAD observes `>= 350 ms` continuous silence. If the user speaks continuously for `> 8,000 ms`, the pending cue expires silently rather than interrupting mid-sentence or delivering stale advice.
