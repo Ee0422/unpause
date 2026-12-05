@@ -193,6 +193,7 @@ class VoiceActivityDetector:
 
     def process_frame(self, frame: AudioFrame) -> VadFrameResult:
         if frame.is_gated_tts:
+            self._scorer.reset()
             self._speech_cand_count = 0
             self._speech_cand_start_ms = None
             self._silence_cand_count = 0

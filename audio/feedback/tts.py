@@ -174,6 +174,8 @@ class WindowsSapiTTSBackend:
             self._queue.put_nowait(None)
         except queue.Full:
             pass
+        if self._worker.is_alive() and threading.current_thread() is not self._worker:
+            self._worker.join(timeout=2.0)
 
 
 class PiperTTSBackend:
