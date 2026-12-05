@@ -51,24 +51,52 @@ def _tokens_match_at_seam(prev_word: str, curr_word: str) -> bool:
     return False
 
 
+def _temporal_overlap(prev: WordToken, curr: WordToken) -> bool:
+    """Return True if two tokens actually overlap in time across a chunk seam."""
+    # Ignore tokens strictly before `prev` in the left-overlap context window.
+    if curr.end_ms <= prev.start_ms + 50:
+        return False
+    if curr.start_ms < prev.end_ms - 50:
+        return True
+    overlap_ms = min(prev.end_ms, curr.end_ms) - max(prev.start_ms, curr.start_ms)
+    if overlap_ms <= 0:
+        return False
+    prev_dur = prev.end_ms - prev.start_ms
+    curr_dur = curr.end_ms - curr.start_ms
+    min_dur = min(prev_dur, curr_dur)
+    if min_dur <= 0:
+        return overlap_ms > 0
+    return overlap_ms > 0.35 * min_dur
+
+
 def stitch_chunk_words(
     committed: list[WordToken],
     decoded: list[WordToken],
     seam_ms: int,
     seam_window_ms: int = 350,
 ) -> list[WordToken]:
-    """Commit decoded words strictly past prior end_ms and deduplicate seam overlaps only."""
+    """Commit decoded words past prior end_ms and resolve temporal/stem overlaps at seams."""
     if not committed:
         return list(decoded)
     if not decoded:
         return list(committed)
 
-    prev_end_ms = committed[-1].end_ms
+    result = list(committed)
     accepted: list[WordToken] = []
-    seam_anchor_ms = max(seam_ms, prev_end_ms)
+    seam_anchor_ms = max(seam_ms, result[-1].end_ms)
 
     for w in decoded:
+        prev = result[-1]
+        prev_end_ms = prev.end_ms
         mid_ms = (w.start_ms + w.end_ms) / 2.0
+
+        # Resolve temporal overlap across chunk seam by keeping the higher-probability token.
+        if len(accepted) == 0 and _temporal_overlap(prev, w):
+            if w.probability > prev.probability:
+                result[-1] = w
+                seam_anchor_ms = max(seam_ms, w.end_ms)
+            continue
+
         if w.end_ms <= prev_end_ms or mid_ms <= prev_end_ms - 80:
             continue
 
@@ -76,18 +104,18 @@ def stitch_chunk_words(
         # never suppressing genuine mid-chunk repetitions inside `decoded`.
         in_seam_zone = (len(accepted) == 0) and (w.start_ms <= seam_anchor_ms + seam_window_ms)
         if in_seam_zone:
-            recent_committed = committed[-2:]
+            recent_committed = result[-2:]
             is_seam_dup = any(
-                (w.start_ms - prev.end_ms) <= seam_window_ms
-                and _tokens_match_at_seam(prev.word, w.word)
-                for prev in recent_committed
+                (w.start_ms - p.end_ms) <= seam_window_ms
+                and _tokens_match_at_seam(p.word, w.word)
+                for p in recent_committed
             )
             if is_seam_dup:
                 continue
 
         accepted.append(w)
 
-    return committed + accepted
+    return result + accepted
 
 
 class ChunkedEnglishSTT:
@@ -198,15 +226,18 @@ class ChunkedEnglishSTT:
             condition_on_previous_text=False,
             vad_filter=False,
             temperature=0.0,
-            repetition_penalty=1.1,
-            no_speech_threshold=0.6,
-            log_prob_threshold=-1.0,
+            repetition_penalty=1.02,
+            no_speech_threshold=0.75,
+            log_prob_threshold=-1.5,
             compression_ratio_threshold=2.4,
         )
 
         safe_end_ms = t_now_ms if final else max(slice_start_ms, t_now_ms - self.right_lookahead_ms)
         decoded_words: list[WordToken] = []
         for seg in raw_segments:
+            seg_lower = str(getattr(seg, "text", "")).strip().lower()
+            if "thank you for watching" in seg_lower or "thanks for watching" in seg_lower:
+                continue
             for w in getattr(seg, "words", None) or []:
                 raw_text = str(getattr(w, "word", "")).strip()
                 cleaned = raw_text.lstrip("-").strip()
@@ -245,7 +276,10 @@ class ChunkedEnglishSTT:
         if self._first_speech_ms is None:
             effective_window_ms = 0
         else:
-            effective_window_ms = min(self.window_ms, max(0, t_now_ms - self._first_speech_ms))
+            origin_ms = self._first_speech_ms
+            if self._rolling_words:
+                origin_ms = min(origin_ms, self._rolling_words[0].start_ms)
+            effective_window_ms = min(self.window_ms, max(0, t_now_ms - origin_ms))
 
         utterance_start = self._first_speech_ms if self._first_speech_ms is not None else win_start
         disfluencies = detect_disfluencies(self._rolling_words, utterance_start_ms=utterance_start)

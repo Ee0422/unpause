@@ -96,7 +96,7 @@
         { "t_ms": 1880, "text": "um", "kind": "filler" },
         { "t_ms": 4750, "text": "uh", "kind": "filler" },
         { "t_ms": 8460, "text": "um", "kind": "filler" },
-        { "t_ms": 11400, "text": "so", "kind": "contextual_so" },
+        { "t_ms": 11700, "text": "so", "kind": "contextual_so" },
         { "t_ms": 12490, "text": "uh", "kind": "filler" }
       ],
       "control_non_fillers": [

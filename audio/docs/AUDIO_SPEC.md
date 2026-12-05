@@ -76,7 +76,7 @@ audio/schemas.py  (leaf typed contracts; zero sibling imports)
 | **1B: English STT** | `faster-whisper` `tiny.en` (`int8`, `cpu`, `beam_size=1`, `language="en"`) | Up to `4,000 ms` active speech + `500 ms` left context overlap | `2,000 ms` (`2.0 s`) | `<= 800 ms` / hop (**RTF < 0.50**) | `<= 2,800 ms` post-speech |
 | **1B: Disfluency** | Verbatim prompt + contextual `"so"` + repetition detector | `10,000 ms` stitched word buffer | `2,000 ms` (`2.0 s`) | `< 5 ms` | Included in Stage 2 |
 | **2: Analysis** | Rolling 4-dimension evaluator + `SessionScore` | `10,000 ms` (`10.0 s`) rolling window | `2,000 ms` (`2.0 s`) | **`< 50 ms`** | `< 50 ms` after STT |
-| **3: Feedback** | Anti-nag + natural-gap gate + offline TTS (`piper-tts` ONNX / SAPI5 fallback) | 1-slot pending cue (`3,000 ms` max TTL) | Checked every `32 ms` VAD frame | Synthesis `~80–150 ms` | Speaks on first `>= 350 ms` gap |
+| **3: Feedback** | Anti-nag + natural-gap gate + offline TTS (`piper-tts` ONNX / SAPI5 fallback) | 1-slot pending cue (`8,000 ms` max TTL) | Checked every `32 ms` VAD frame | Synthesis `~80–150 ms` | Speaks on first `>= 350 ms` gap |
 
 ### 3.3 `faster-whisper` Streaming & Anti-Stripping Configuration
 To counter Whisper's default removal of disfluencies and silence hallucinations on CPU:
@@ -237,7 +237,7 @@ Because a single `1.6 s` pause remains inside the `10.0 s` sliding window for up
 | `clarity_low` | `clarity` | `warning` | `"Articulate each key point clearly."` |
 
 ### 6.5 Natural-Gap Delivery & Half-Duplex Echo Isolation
-1. **Natural-Gap Gate:** When a `FeedbackEvent` fires, it enters a 1-slot pending queue (`max_ttl_ms = 3,000`). TTS starts playback only once Stage 1A VAD observes `>= 350 ms` continuous silence. If the user speaks continuously for `> 3,000 ms`, the pending cue expires silently rather than interrupting mid-sentence or delivering stale advice.
+1. **Natural-Gap Gate:** When a `FeedbackEvent` fires, it enters a 1-slot pending queue (`max_ttl_ms = 8,000`). TTS starts playback only once Stage 1A VAD observes `>= 350 ms` continuous silence. If the user speaks continuously for `> 8,000 ms`, the pending cue expires silently rather than interrupting mid-sentence or delivering stale advice.
 2. **Non-Blocking Threading:** Synthesis and playback run on a dedicated daemon worker thread so `capture` and `features` frames never block.
 3. **Half-Duplex Mic Gate + `400 ms` Tail Guard:** For `[tts_start_ms, tts_end_ms + 400 ms]`, incoming `AudioFrame` instances are tagged `is_gated_tts=True` and discarded from VAD pause timers, RMS/F0 windows, and Whisper buffers—eliminating speaker-to-mic echo loops.
 4. **Swappable Offline Windows TTS Backend:**

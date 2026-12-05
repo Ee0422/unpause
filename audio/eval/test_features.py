@@ -359,7 +359,7 @@ class TestStage1Features(unittest.TestCase):
             WordToken("built", 14850, 15150, 0.98),
         ]
         merged = stitch_chunk_words(committed, decoded, seam_ms=14000, seam_window_ms=350)
-        self.assertEqual([w.word for w in merged], ["distributed", "locks.", "we", "we", "built"])
+        self.assertEqual([w.word for w in merged], ["distributed", "locks", "we", "we", "built"])
 
         # Also check stem/punctuation seam match ("so..." -> "So," within 350ms)
         committed_so = [WordToken("conditions,", 10396, 11036, 0.90), WordToken("so...", 11596, 11950, 0.67)]
@@ -384,6 +384,23 @@ class TestStage1Features(unittest.TestCase):
         loud = _rms_scaled_harmonic_tone(1.0, 180.0, -14.0)
         unchanged = normalize_stt_gain(loud, target_dbfs=-20.0, max_gain_db=18.0)
         self.assertAlmostEqual(compute_rms_dbfs(unchanged), -14.0, delta=0.1)
+
+    def test_stt_time_overlap_keeps_higher_prob_token(self) -> None:
+        # ("aligned.", 4988..5188, p=0.24) + ("lines.", 5104..6084, p=0.86) -> keep "lines."
+        merged_align = stitch_chunk_words(
+            [WordToken("it's", 4748, 4988, 0.50), WordToken("aligned.", 4988, 5188, 0.24)],
+            [WordToken("lines.", 5104, 6084, 0.86), WordToken("True", 6324, 6444, 0.60)],
+            seam_ms=5200,
+        )
+        self.assertEqual([w.word for w in merged_align], ["it's", "lines.", "True"])
+
+        # ("weeks,", 13492..13732, p=0.72) vs ("wigs", 13476..13936, p=0.50) -> keep "weeks,"
+        merged_weeks = stitch_chunk_words(
+            [WordToken("two", 13272, 13492, 0.65), WordToken("weeks,", 13492, 13732, 0.72)],
+            [WordToken("wigs", 13476, 13936, 0.50), WordToken("P99", 13936, 14716, 0.51)],
+            seam_ms=13800,
+        )
+        self.assertEqual([w.word for w in merged_weeks], ["two", "weeks,", "P99"])
 
 
 if __name__ == "__main__":

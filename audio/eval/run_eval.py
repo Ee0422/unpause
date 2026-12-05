@@ -7,14 +7,20 @@ import json
 import sys
 import time
 import wave
+from collections import deque
 from pathlib import Path
 from typing import Any
 
+from audio.analyzer.metrics import RollingAnalyzer
+from audio.analyzer.scorer import compute_session_score
 from audio.features.disfluency import detect_disfluencies, normalize_token
 from audio.features.dsp import AcousticFeatureExtractor
 from audio.features.stt import ChunkedEnglishSTT, DEFAULT_WHISPER_MODEL
 from audio.features.vad import VadBackendName, VoiceActivityDetector
-from audio.schemas import AcousticFeatures, AudioFrame, DisfluencyHit
+from audio.feedback.echo_gate import HalfDuplexEchoGate
+from audio.feedback.policy import CoachingPolicy
+from audio.feedback.tts import MockTTSBackend
+from audio.schemas import AcousticFeatures, AudioFrame, DimensionMetrics, DisfluencyHit, FeedbackEvent
 
 SAMPLE_RATE_HZ = 16000
 CHANNELS = 1
@@ -178,10 +184,11 @@ def evaluate_fixture(
     whisper_model: str = DEFAULT_WHISPER_MODEL,
     vad_backend: VadBackendName = "auto",
     max_rtf: float = 0.50,
+    stage: str = "all",
     stt_instance: ChunkedEnglishSTT | None = None,
     shared_model: Any | None = None,
 ) -> dict[str, Any]:
-    """Stream one .wav fixture through Stage 1 features and evaluate acceptance gates."""
+    """Stream one .wav fixture through Stage 1 (and Stage 2/3 if stage=='all') and evaluate gates."""
     frames, duration_ms = load_wav_frames(wav_path, frame_ms=DEFAULT_FRAME_MS)
     vad = VoiceActivityDetector(backend=vad_backend)
     extractor = AcousticFeatureExtractor(vad=vad)
@@ -190,7 +197,15 @@ def evaluate_fixture(
     else:
         stt = ChunkedEnglishSTT(model_size=whisper_model, model=shared_model)
 
+    run_stage_2_3 = stage == "all"
+    analyzer = RollingAnalyzer() if run_stage_2_3 else None
+    echo_gate = HalfDuplexEchoGate(tail_guard_ms=400) if run_stage_2_3 else None
+    tts = MockTTSBackend(echo_gate=echo_gate) if run_stage_2_3 else None
+    policy = CoachingPolicy() if run_stage_2_3 else None
+
     acoustic_history: list[AcousticFeatures] = []
+    metrics_history: list[DimensionMetrics] = []
+    voiced_rms_win: deque[tuple[int, float]] = deque()
     first_speech_ms: int | None = None
     last_speech_ms: int | None = None
 
@@ -202,10 +217,66 @@ def evaluate_fixture(
             if first_speech_ms is None:
                 first_speech_ms = frame.t_ms
             last_speech_ms = frame.t_ms + frame.duration_ms
-        stt.push_frame(frame, is_speech=feats.is_speech)
+            voiced_rms_win.append((frame.t_ms, feats.rms_dbfs))
+
+        cutoff = frame.t_ms - 10000
+        while voiced_rms_win and voiced_rms_win[0][0] < cutoff:
+            voiced_rms_win.popleft()
+
+        if run_stage_2_3 and policy is not None:
+            policy.on_vad_frame(
+                t_ms=frame.t_ms,
+                is_speech=feats.is_speech,
+                frame_duration_ms=frame.duration_ms,
+                tts=tts,
+            )
+
+        tw = stt.push_frame(frame, is_speech=feats.is_speech)
+        if run_stage_2_3 and tw is not None and analyzer is not None and policy is not None:
+            mean_rms = (
+                sum(v for _, v in voiced_rms_win) / len(voiced_rms_win)
+                if voiced_rms_win
+                else feats.rms_dbfs
+            )
+            dm = analyzer.evaluate(
+                t_ms=tw.window_end_ms,
+                acoustic=feats,
+                transcript=tw,
+                recent_pauses=extractor.pauses,
+                voiced_rms_mean_dbfs=mean_rms,
+            )
+            metrics_history.append(dm)
+            policy.on_hop(
+                metrics=dm,
+                recent_pauses=extractor.pauses,
+                active_pause_ms=feats.active_pause_ms,
+            )
 
     end_t_ms = frames[-1].t_ms + frames[-1].duration_ms if frames else 0
-    stt.flush(end_t_ms)
+    final_tw = stt.flush(end_t_ms)
+    if run_stage_2_3 and analyzer is not None and policy is not None and acoustic_history:
+        last_feats = acoustic_history[-1]
+        if not metrics_history or metrics_history[-1].t_ms < end_t_ms:
+            mean_rms = (
+                sum(v for _, v in voiced_rms_win) / len(voiced_rms_win)
+                if voiced_rms_win
+                else last_feats.rms_dbfs
+            )
+            dm = analyzer.evaluate(
+                t_ms=end_t_ms,
+                acoustic=last_feats,
+                transcript=final_tw,
+                recent_pauses=extractor.pauses,
+                voiced_rms_mean_dbfs=mean_rms,
+            )
+            metrics_history.append(dm)
+            policy.on_hop(
+                metrics=dm,
+                recent_pauses=extractor.pauses,
+                active_pause_ms=last_feats.active_pause_ms,
+            )
+        policy.flush(t_ms=end_t_ms, tts=tts)
+
     wall_s = time.perf_counter() - t_wall_start
 
     audio_s = max(duration_ms / 1000.0, 1e-6)
@@ -284,6 +355,42 @@ def evaluate_fixture(
     if max_halluc is not None and word_count > int(max_halluc):
         failures.append(f"word_count={word_count} > {max_halluc}")
 
+    alert_failures: list[str] = []
+    mean_analysis_ms = 0.0
+    max_analysis_ms = 0.0
+    alerts: list[FeedbackEvent] = []
+    alert_dims: list[str] = []
+    overall_score: float | None = None
+
+    if run_stage_2_3 and analyzer is not None and policy is not None:
+        a_times = analyzer.compute_times_ms
+        mean_analysis_ms = float(sum(a_times) / len(a_times)) if a_times else 0.0
+        max_analysis_ms = float(max(a_times)) if a_times else 0.0
+        alerts = list(policy.delivered_events)
+        alert_dims = sorted({a.dimension for a in alerts})
+        score_obj = compute_session_score(end_t_ms, duration_ms, metrics_history, alerts)
+        overall_score = score_obj.overall_score_0_100
+
+        max_analysis_gate = float(gates.get("max_analysis_latency_ms", 50))
+        if max_analysis_ms > max_analysis_gate:
+            alert_failures.append(f"max_analysis_ms={max_analysis_ms:.2f} > {max_analysis_gate}")
+
+        min_alerts = fixture.get("min_alerts")
+        max_alerts = fixture.get("max_alerts")
+        if min_alerts is not None and len(alerts) < int(min_alerts):
+            alert_failures.append(f"alerts={len(alerts)} < min_alerts={min_alerts}")
+        if max_alerts is not None and len(alerts) > int(max_alerts):
+            alert_failures.append(f"alerts={len(alerts)} > max_alerts={max_alerts}")
+
+        expected_dims = list(fixture.get("expected_alert_dimensions", []))
+        for dim in expected_dims:
+            if dim not in alert_dims:
+                alert_failures.append(f"missing_alert_dim={dim} (got={alert_dims})")
+
+    stage1_passed = len(failures) == 0
+    alert_gate_passed = len(alert_failures) == 0 if run_stage_2_3 else True
+    all_failures = failures + alert_failures
+
     return {
         "id": fixture["id"],
         "filename": fixture["filename"],
@@ -306,10 +413,20 @@ def evaluate_fixture(
         "max_rms_drop_db": round(max_rms_drop, 3),
         "mean_dsp_ms": round(mean_dsp_ms, 3),
         "max_dsp_ms": round(max_dsp_ms, 3),
+        "mean_analysis_ms": round(mean_analysis_ms, 3),
+        "max_analysis_ms": round(max_analysis_ms, 3),
         "rtf": round(rtf, 4),
-        "stage2_3_alert_gates": "pending_stage_2_3",
-        "passed": len(failures) == 0,
-        "failures": failures,
+        "alerts": [a.to_dict() for a in alerts],
+        "alert_count": len(alerts),
+        "alert_dimensions": alert_dims,
+        "expected_alert_dimensions": list(fixture.get("expected_alert_dimensions", [])),
+        "overall_score_0_100": overall_score,
+        "stage2_3_alert_gates": "evaluated" if run_stage_2_3 else "pending_stage_2_3",
+        "stage1_passed": stage1_passed,
+        "alert_gate_passed": alert_gate_passed,
+        "passed": stage1_passed and alert_gate_passed,
+        "failures": all_failures,
+        "alert_failures": alert_failures,
     }
 
 
@@ -334,10 +451,35 @@ def _format_table(results: list[dict[str, Any]]) -> str:
         )
         dsp_str = f"{r['mean_dsp_ms']:.2f}"
         rtf_str = f"{r['rtf']:.3f}"
-        status = "PASS" if r["passed"] else f"FAIL ({'; '.join(r['failures'])})"
+        status = "PASS" if r["stage1_passed"] else f"FAIL ({'; '.join(r['failures'])})"
         lines.append(
             f"{r['id']:<16} | {dur_s:>6} | {wpm:>6} | {fill_pr:>9} | "
             f"{r['grammatical_so_fp']:>4} | {pause_err:>8} | {dsp_str:>8} | {rtf_str:>6} | {status}"
+        )
+    return "\n".join(lines)
+
+
+def _format_alert_matrix(results: list[dict[str, Any]]) -> str:
+    header = (
+        f"{'Fixture':<16} | {'Alerts':>6} | {'Alert Dims':<14} | {'Expected Dims':<14} | "
+        f"{'Anal(ms)':>8} | {'RTF':>6} | {'Score':>5} | {'Alert Gate'}"
+    )
+    sep = "-" * len(header)
+    lines = [header, sep]
+    for r in results:
+        got_dims = ",".join(r["alert_dimensions"]) if r["alert_dimensions"] else "none"
+        exp_dims = ",".join(r["expected_alert_dimensions"]) if r["expected_alert_dimensions"] else "none"
+        anal_str = f"{r['max_analysis_ms']:.2f}"
+        rtf_str = f"{r['rtf']:.3f}"
+        score_str = f"{r['overall_score_0_100']:.1f}" if r["overall_score_0_100"] is not None else "n/a"
+        reasons = "; ".join(a["reason_code"] for a in r["alerts"])
+        if r["alert_gate_passed"]:
+            gate_str = f"PASS ({reasons})" if reasons else "PASS"
+        else:
+            gate_str = f"FAIL ({'; '.join(r['alert_failures'])})"
+        lines.append(
+            f"{r['id']:<16} | {r['alert_count']:>6} | {got_dims:<14} | {exp_dims:<14} | "
+            f"{anal_str:>8} | {rtf_str:>6} | {score_str:>5} | {gate_str}"
         )
     return "\n".join(lines)
 
@@ -377,6 +519,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=float,
         default=0.50,
         help="Hard CPU Real-Time Factor ceiling (default: 0.50).",
+    )
+    parser.add_argument(
+        "--stage",
+        choices=["1", "all"],
+        default="all",
+        help="Pipeline stages to evaluate: '1' (features only) or 'all' (Stages 1->2->3).",
     )
     parser.add_argument(
         "--fail-fast",
@@ -425,6 +573,7 @@ def main(argv: list[str] | None = None) -> int:
                 whisper_model=args.whisper_model,
                 vad_backend=args.vad_backend,
                 max_rtf=args.max_rtf,
+                stage=args.stage,
                 shared_model=shared_model,
             )
         except (FileNotFoundError, ValueError, wave.Error) as exc:
@@ -436,12 +585,15 @@ def main(argv: list[str] | None = None) -> int:
             break
 
     all_passed = all(r["passed"] for r in results)
+    alert_matrix_passed = all(r["alert_gate_passed"] for r in results)
     report = {
         "manifest": str(manifest_path),
         "whisper_model": args.whisper_model,
         "vad_backend": args.vad_backend,
+        "stage": args.stage,
         "max_rtf": args.max_rtf,
         "all_passed": all_passed,
+        "alert_matrix_passed": alert_matrix_passed,
         "results": results,
     }
 
@@ -449,8 +601,14 @@ def main(argv: list[str] | None = None) -> int:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
+    print("=== STAGE 1 FEATURE METRICS ===")
     print(_format_table(results))
-    print(f"\nReport written to {out_path} | all_passed={all_passed}")
+    if args.stage == "all":
+        print("\n=== END-TO-END ALERT MATRIX (STAGES 1 -> 2 -> 3) ===")
+        print(_format_alert_matrix(results))
+    print(
+        f"\nReport written to {out_path} | alert_matrix_passed={alert_matrix_passed} | all_passed={all_passed}"
+    )
     return 0 if all_passed else 1
 
 
