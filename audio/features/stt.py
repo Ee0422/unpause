@@ -1,7 +1,8 @@
 """Chunked English-only `faster-whisper` wrapper (`audio/features/stt.py`).
 
-Uses a verbatim disfluency `initial_prompt`, `condition_on_previous_text=False`,
-and upstream VAD gating so pure silence never invokes Whisper decoding.
+Uses a minimal hesitation-only `initial_prompt`, `condition_on_previous_text=False`,
+STT-only gain normalization, boundary-seam deduplication, and upstream VAD gating
+so pure silence never invokes Whisper decoding.
 """
 
 from __future__ import annotations
@@ -11,13 +12,82 @@ from typing import Any
 
 import numpy as np
 
-from audio.features.disfluency import count_hedges, detect_disfluencies
+from audio.features.disfluency import CORE_FILLERS, count_hedges, detect_disfluencies, normalize_token
 from audio.schemas import AudioFrame, TranscriptWindow, WordToken
 
 DEFAULT_WHISPER_MODEL = "tiny.en"
-VERBATIM_INITIAL_PROMPT = (
-    "Umm, uh, let me think, like, er, ah, so, you know, I mean, basically, well..."
-)
+VERBATIM_INITIAL_PROMPT = "Um, uh, er, ah, hmm."
+
+
+def normalize_stt_gain(
+    audio_f32: np.ndarray,
+    target_dbfs: float = -20.0,
+    max_gain_db: float = 18.0,
+) -> np.ndarray:
+    """Boost quiet voiced audio slices toward target_dbfs (capped at +max_gain_db) for Whisper only."""
+    if audio_f32.size == 0:
+        return audio_f32.copy()
+    rms = float(np.sqrt(np.mean(audio_f32.astype(np.float64) ** 2)))
+    if rms <= 1e-5:
+        return audio_f32.copy()
+    target_rms = 10.0 ** (target_dbfs / 20.0)
+    max_linear_gain = 10.0 ** (max_gain_db / 20.0)
+    gain = max(1.0, min(target_rms / rms, max_linear_gain))
+    if gain <= 1.0001:
+        return audio_f32.copy()
+    return np.clip(audio_f32 * gain, -0.99, 0.99).astype(np.float32)
+
+
+def _tokens_match_at_seam(prev_word: str, curr_word: str) -> bool:
+    prev_norm = normalize_token(prev_word)
+    curr_norm = normalize_token(curr_word)
+    if not prev_norm or not curr_norm:
+        return False
+    if prev_norm == curr_norm:
+        return True
+    if len(prev_norm) >= 3 and len(curr_norm) >= 3:
+        if prev_norm.startswith(curr_norm) or curr_norm.startswith(prev_norm):
+            return abs(len(prev_norm) - len(curr_norm)) <= 2
+    return False
+
+
+def stitch_chunk_words(
+    committed: list[WordToken],
+    decoded: list[WordToken],
+    seam_ms: int,
+    seam_window_ms: int = 350,
+) -> list[WordToken]:
+    """Commit decoded words strictly past prior end_ms and deduplicate seam overlaps only."""
+    if not committed:
+        return list(decoded)
+    if not decoded:
+        return list(committed)
+
+    prev_end_ms = committed[-1].end_ms
+    accepted: list[WordToken] = []
+    seam_anchor_ms = max(seam_ms, prev_end_ms)
+
+    for w in decoded:
+        mid_ms = (w.start_ms + w.end_ms) / 2.0
+        if w.end_ms <= prev_end_ms or mid_ms <= prev_end_ms - 80:
+            continue
+
+        # Suppress duplicate/split tokens ONLY at the chunk-overlap seam window,
+        # never suppressing genuine mid-chunk repetitions inside `decoded`.
+        in_seam_zone = (len(accepted) == 0) and (w.start_ms <= seam_anchor_ms + seam_window_ms)
+        if in_seam_zone:
+            recent_committed = committed[-2:]
+            is_seam_dup = any(
+                (w.start_ms - prev.end_ms) <= seam_window_ms
+                and _tokens_match_at_seam(prev.word, w.word)
+                for prev in recent_committed
+            )
+            if is_seam_dup:
+                continue
+
+        accepted.append(w)
+
+    return committed + accepted
 
 
 class ChunkedEnglishSTT:
@@ -33,8 +103,9 @@ class ChunkedEnglishSTT:
         cpu_threads: int = 4,
         window_ms: int = 10000,
         chunk_ms: int = 4000,
-        overlap_ms: int = 500,
+        overlap_ms: int = 1500,
         hop_ms: int = 2000,
+        right_lookahead_ms: int = 500,
         initial_prompt: str = VERBATIM_INITIAL_PROMPT,
         model: Any | None = None,
     ) -> None:
@@ -46,6 +117,7 @@ class ChunkedEnglishSTT:
         self.chunk_ms = int(chunk_ms)
         self.overlap_ms = int(overlap_ms)
         self.hop_ms = int(hop_ms)
+        self.right_lookahead_ms = max(0, int(right_lookahead_ms))
         self.initial_prompt = initial_prompt
         self._model = model
 
@@ -59,6 +131,7 @@ class ChunkedEnglishSTT:
         self._last_hop_ms = 0
         self._last_commit_ms = 0
         self._first_speech_ms: int | None = None
+        self._last_voiced_ms: int | None = None
         self._voiced_frames_in_hop = 0
         self._all_words: list[WordToken] = []
         self._rolling_words: list[WordToken] = []
@@ -101,55 +174,69 @@ class ChunkedEnglishSTT:
             self._buffered_samples = int(joined.size)
         return joined, self._buffer_start_ms
 
-    def _decode_and_stitch(self, t_now_ms: int) -> None:
+    def _decode_and_stitch(self, t_now_ms: int, final: bool = False) -> None:
         audio_slice, slice_start_ms = self._get_slice_audio()
+        trim_end_ms = t_now_ms
+        if self._last_voiced_ms is not None:
+            trim_end_ms = min(t_now_ms, self._last_voiced_ms + 160)
+            keep_samples = int(round((trim_end_ms - slice_start_ms) * self.SAMPLE_RATE_HZ / 1000.0))
+            if keep_samples > 0 and keep_samples < audio_slice.size:
+                audio_slice = audio_slice[:keep_samples]
+
         if audio_slice.size < int(0.4 * self.SAMPLE_RATE_HZ):
             return
 
+        audio_for_whisper = normalize_stt_gain(audio_slice)
         model = self._ensure_model()
         t0 = time.perf_counter()
         raw_segments, _ = model.transcribe(
-            audio_slice,
+            audio_for_whisper,
             language="en",
             beam_size=1,
             word_timestamps=True,
             initial_prompt=self.initial_prompt,
             condition_on_previous_text=False,
             vad_filter=False,
+            temperature=0.0,
+            repetition_penalty=1.1,
             no_speech_threshold=0.6,
             log_prob_threshold=-1.0,
             compression_ratio_threshold=2.4,
         )
 
+        safe_end_ms = t_now_ms if final else max(slice_start_ms, t_now_ms - self.right_lookahead_ms)
         decoded_words: list[WordToken] = []
         for seg in raw_segments:
             for w in getattr(seg, "words", None) or []:
-                text = str(getattr(w, "word", "")).strip()
-                if not text:
+                raw_text = str(getattr(w, "word", "")).strip()
+                cleaned = raw_text.lstrip("-").strip()
+                norm = normalize_token(cleaned)
+                if not norm:
+                    continue
+                prob = float(max(0.0, min(1.0, float(getattr(w, "probability", 1.0)))))
+                if prob < 0.15 and norm not in CORE_FILLERS:
                     continue
                 start_ms = slice_start_ms + max(0, int(round(float(w.start) * 1000.0)))
                 end_ms = slice_start_ms + max(0, int(round(float(w.end) * 1000.0)))
                 if end_ms < start_ms:
                     end_ms = start_ms
-                prob = float(max(0.0, min(1.0, float(getattr(w, "probability", 1.0)))))
+                if not final and ((start_ms + end_ms) / 2.0) > safe_end_ms:
+                    continue
                 decoded_words.append(
-                    WordToken(word=text, start_ms=start_ms, end_ms=end_ms, probability=prob)
+                    WordToken(word=cleaned, start_ms=start_ms, end_ms=end_ms, probability=prob)
                 )
 
         self._decode_calls += 1
         self._total_stt_compute_s += time.perf_counter() - t0
 
-        commit_cutoff_ms = max(slice_start_ms, self._last_commit_ms - 150)
-        self._all_words = [
-            w for w in self._all_words if ((w.start_ms + w.end_ms) / 2.0) < commit_cutoff_ms
-        ]
-        for w in decoded_words:
-            mid_ms = (w.start_ms + w.end_ms) / 2.0
-            if mid_ms >= commit_cutoff_ms:
-                self._all_words.append(w)
-
+        self._all_words = stitch_chunk_words(
+            committed=self._all_words,
+            decoded=decoded_words,
+            seam_ms=self._last_commit_ms,
+            seam_window_ms=350,
+        )
         self._all_words.sort(key=lambda w: (w.start_ms, w.end_ms))
-        self._last_commit_ms = t_now_ms
+        self._last_commit_ms = max(self._last_commit_ms, min(trim_end_ms, safe_end_ms))
 
     def _build_window(self, t_now_ms: int) -> TranscriptWindow:
         win_start = max(0, t_now_ms - self.window_ms)
@@ -202,6 +289,7 @@ class ChunkedEnglishSTT:
             samples = np.frombuffer(frame.pcm_s16le, dtype=np.int16).astype(np.float32) / 32768.0
             if is_speech:
                 self._voiced_frames_in_hop += 1
+                self._last_voiced_ms = t_now_ms
                 if self._first_speech_ms is None:
                     self._first_speech_ms = frame.t_ms
 
@@ -221,9 +309,11 @@ class ChunkedEnglishSTT:
         return self._build_window(t_now_ms=t_now_ms)
 
     def flush(self, t_now_ms: int) -> TranscriptWindow:
-        """Flush any trailing voiced hop at the end of an offline clip."""
-        if self._voiced_frames_in_hop > 0:
-            self._decode_and_stitch(t_now_ms=t_now_ms)
+        """Flush any trailing voiced hop or lookahead tail at the end of an offline clip."""
+        if self._voiced_frames_in_hop > 0 or (
+            self._last_voiced_ms is not None and self._last_commit_ms < self._last_voiced_ms
+        ):
+            self._decode_and_stitch(t_now_ms=t_now_ms, final=True)
             self._voiced_frames_in_hop = 0
             self._last_hop_ms = t_now_ms
         return self._build_window(t_now_ms=t_now_ms)

@@ -71,6 +71,18 @@ def load_wav_frames(wav_path: Path, frame_ms: int = DEFAULT_FRAME_MS) -> tuple[l
     return frames, duration_ms
 
 
+def _filler_matches(exp_norm: str, det_norm: str) -> bool:
+    if exp_norm == det_norm:
+        return True
+    uh_group = {"uh", "uhh", "er", "erm"}
+    um_group = {"um", "umm"}
+    if exp_norm in uh_group and det_norm in uh_group:
+        return True
+    if exp_norm in um_group and det_norm in um_group:
+        return True
+    return False
+
+
 def _match_fillers(
     detected_hits: tuple[DisfluencyHit, ...],
     expected_fillers: list[dict[str, Any]],
@@ -104,7 +116,7 @@ def _match_fillers(
         for i, hit in enumerate(filler_hits):
             if i in matched_detected:
                 continue
-            if normalize_token(hit.text) == exp_text:
+            if _filler_matches(exp_text, normalize_token(hit.text)):
                 dist = abs(hit.t_ms - exp_t)
                 if dist <= tolerance_ms and dist < best_dist:
                     best_dist = dist
@@ -127,33 +139,34 @@ def _match_pauses(
     if not expected_pauses:
         return None, 0, 0
 
-    matched: set[int] = set()
+    max_assoc_window_ms = max(start_tol_ms * 3, 750)
+    candidates: list[tuple[int, int, int, int, int]] = []
+    for ei, exp in enumerate(expected_pauses):
+        exp_start = int(exp["start_ms"])
+        exp_dur = int(exp["duration_ms"])
+        for di, det in enumerate(detected_pauses):
+            s_err = abs(det["start_ms"] - exp_start)
+            if s_err > max_assoc_window_ms:
+                continue
+            d_err = abs(det["duration_ms"] - exp_dur)
+            candidates.append((s_err + d_err, ei, di, s_err, d_err))
+
+    candidates.sort(key=lambda item: item[0])
+    matched_exp: set[int] = set()
+    matched_det: set[int] = set()
     hits = 0
     max_start_err = 0
     max_dur_err = 0
 
-    for exp in expected_pauses:
-        exp_start = int(exp["start_ms"])
-        exp_dur = int(exp["duration_ms"])
-        best_idx: int | None = None
-        best_err = 10**9
-        for i, det in enumerate(detected_pauses):
-            if i in matched:
-                continue
-            start_err = abs(det["start_ms"] - exp_start)
-            dur_err = abs(det["duration_ms"] - exp_dur)
-            if start_err + dur_err < best_err:
-                best_err = start_err + dur_err
-                best_idx = i
-        if best_idx is not None:
-            matched.add(best_idx)
-            det = detected_pauses[best_idx]
-            s_err = abs(det["start_ms"] - exp_start)
-            d_err = abs(det["duration_ms"] - exp_dur)
-            max_start_err = max(max_start_err, s_err)
-            max_dur_err = max(max_dur_err, d_err)
-            if s_err <= start_tol_ms and d_err <= dur_tol_ms:
-                hits += 1
+    for _, ei, di, s_err, d_err in candidates:
+        if ei in matched_exp or di in matched_det:
+            continue
+        matched_exp.add(ei)
+        matched_det.add(di)
+        max_start_err = max(max_start_err, s_err)
+        max_dur_err = max(max_dur_err, d_err)
+        if s_err <= start_tol_ms and d_err <= dur_tol_ms:
+            hits += 1
 
     return float(hits / len(expected_pauses)), max_start_err, max_dur_err
 
@@ -166,22 +179,29 @@ def evaluate_fixture(
     vad_backend: VadBackendName = "auto",
     max_rtf: float = 0.50,
     stt_instance: ChunkedEnglishSTT | None = None,
+    shared_model: Any | None = None,
 ) -> dict[str, Any]:
     """Stream one .wav fixture through Stage 1 features and evaluate acceptance gates."""
     frames, duration_ms = load_wav_frames(wav_path, frame_ms=DEFAULT_FRAME_MS)
     vad = VoiceActivityDetector(backend=vad_backend)
     extractor = AcousticFeatureExtractor(vad=vad)
-    stt = stt_instance if stt_instance is not None else ChunkedEnglishSTT(model_size=whisper_model)
+    if stt_instance is not None:
+        stt = stt_instance
+    else:
+        stt = ChunkedEnglishSTT(model_size=whisper_model, model=shared_model)
 
     acoustic_history: list[AcousticFeatures] = []
     first_speech_ms: int | None = None
+    last_speech_ms: int | None = None
 
     t_wall_start = time.perf_counter()
     for frame in frames:
         feats = extractor.process_frame(frame)
         acoustic_history.append(feats)
-        if feats.is_speech and first_speech_ms is None:
-            first_speech_ms = frame.t_ms
+        if feats.is_speech:
+            if first_speech_ms is None:
+                first_speech_ms = frame.t_ms
+            last_speech_ms = frame.t_ms + frame.duration_ms
         stt.push_frame(frame, is_speech=feats.is_speech)
 
     end_t_ms = frames[-1].t_ms + frames[-1].duration_ms if frames else 0
@@ -197,7 +217,8 @@ def evaluate_fixture(
     all_words = stt.all_words
     word_count = len(all_words)
     speech_origin_ms = first_speech_ms if first_speech_ms is not None else (all_words[0].start_ms if all_words else 0)
-    active_span_s = max((duration_ms - speech_origin_ms) / 1000.0, 1.0)
+    speech_end_ms = last_speech_ms if last_speech_ms is not None else (all_words[-1].end_ms if all_words else duration_ms)
+    active_span_s = max((speech_end_ms - speech_origin_ms) / 1000.0, 1.0)
     measured_wpm = (word_count / active_span_s) * 60.0 if word_count > 0 else 0.0
 
     ref_wpm = float(fixture.get("reference_wpm", 0.0) or 0.0)
@@ -382,6 +403,17 @@ def main(argv: list[str] | None = None) -> int:
     fixtures = manifest.get("fixtures", [])
     fixtures_dir = Path(args.fixtures_dir)
 
+    shared_model = None
+    if fixtures:
+        from faster_whisper import WhisperModel
+
+        shared_model = WhisperModel(
+            args.whisper_model,
+            device="cpu",
+            compute_type="int8",
+            cpu_threads=4,
+        )
+
     results: list[dict[str, Any]] = []
     for fixture in fixtures:
         wav_path = fixtures_dir / fixture["filename"]
@@ -393,6 +425,7 @@ def main(argv: list[str] | None = None) -> int:
                 whisper_model=args.whisper_model,
                 vad_backend=args.vad_backend,
                 max_rtf=args.max_rtf,
+                shared_model=shared_model,
             )
         except (FileNotFoundError, ValueError, wave.Error) as exc:
             print(f"ERROR: Invalid or missing WAV fixture '{wav_path}': {exc}", file=sys.stderr)

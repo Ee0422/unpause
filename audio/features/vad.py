@@ -156,17 +156,19 @@ class VoiceActivityDetector:
         self,
         backend: VadBackendName = "auto",
         speech_threshold: float = 0.50,
-        silence_threshold: float = 0.35,
+        silence_threshold: float = 0.42,
         min_speech_frames: int = 2,
-        hangover_frames: int = 3,
+        hangover_frames: int = 2,
         min_pause_ms: int = 1200,
         energy_threshold_dbfs: float = -38.0,
+        silero_energy_floor_dbfs: float = -44.0,
     ) -> None:
         self.speech_threshold = float(speech_threshold)
         self.silence_threshold = float(silence_threshold)
         self.min_speech_frames = max(1, int(min_speech_frames))
         self.hangover_frames = max(1, int(hangover_frames))
         self.min_pause_ms = max(0, int(min_pause_ms))
+        self.silero_energy_floor_dbfs = float(silero_energy_floor_dbfs)
         self._scorer = _create_scorer(backend=backend, energy_threshold_dbfs=energy_threshold_dbfs)
         self.reset()
 
@@ -207,6 +209,11 @@ class VoiceActivityDetector:
 
         samples = np.frombuffer(frame.pcm_s16le, dtype=np.int16).astype(np.float32) / 32768.0
         prob = self._scorer.score(samples)
+        if self._scorer.backend_name == "silero" and samples.size > 0:
+            rms = float(np.sqrt(np.mean(samples * samples)))
+            rms_dbfs = 20.0 * math.log10(max(rms, 1e-6))
+            if rms_dbfs < self.silero_energy_floor_dbfs:
+                prob = min(prob, 0.20)
         completed_pause: PauseInterval | None = None
 
         if not self._in_speech:

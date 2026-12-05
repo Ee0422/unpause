@@ -14,7 +14,7 @@ import numpy as np
 from audio.eval.run_eval import evaluate_fixture, load_wav_frames
 from audio.features.disfluency import detect_disfluencies
 from audio.features.dsp import AcousticFeatureExtractor, compute_rms_dbfs, estimate_f0_yin
-from audio.features.stt import ChunkedEnglishSTT
+from audio.features.stt import ChunkedEnglishSTT, normalize_stt_gain, stitch_chunk_words
 from audio.features.vad import VoiceActivityDetector
 from audio.schemas import WordToken
 
@@ -346,6 +346,44 @@ class TestStage1Features(unittest.TestCase):
             (8350, "filler", "ah"),
         ]
         self.assertEqual(summary, expected)
+
+    def test_stt_seam_deduplication_preserves_mid_chunk_stutters(self) -> None:
+        committed = [
+            WordToken("distributed", 13072, 13692, 0.85),
+            WordToken("locks.", 13692, 14092, 0.72),
+        ]
+        decoded = [
+            WordToken("locks", 13988, 14228, 0.79),  # seam duplicate within +-350ms -> drop
+            WordToken("we", 14400, 14550, 0.96),
+            WordToken("we", 14650, 14800, 0.94),     # genuine mid-chunk stutter -> preserve!
+            WordToken("built", 14850, 15150, 0.98),
+        ]
+        merged = stitch_chunk_words(committed, decoded, seam_ms=14000, seam_window_ms=350)
+        self.assertEqual([w.word for w in merged], ["distributed", "locks.", "we", "we", "built"])
+
+        # Also check stem/punctuation seam match ("so..." -> "So," within 350ms)
+        committed_so = [WordToken("conditions,", 10396, 11036, 0.90), WordToken("so...", 11596, 11950, 0.67)]
+        decoded_so = [WordToken("So,", 12150, 12250, 0.90), WordToken("uh,", 12350, 12490, 0.80)]
+        merged_so = stitch_chunk_words(committed_so, decoded_so, seam_ms=12000, seam_window_ms=350)
+        self.assertEqual([w.word for w in merged_so], ["conditions,", "so...", "uh,"])
+
+    def test_stt_only_gain_normalization(self) -> None:
+        quiet = _rms_scaled_harmonic_tone(1.0, 180.0, -36.0)
+        raw_db_before = compute_rms_dbfs(quiet)
+        boosted = normalize_stt_gain(quiet, target_dbfs=-20.0, max_gain_db=18.0)
+        self.assertAlmostEqual(compute_rms_dbfs(boosted), -20.0, delta=0.3)
+        # Raw array for DSP must remain untouched (-36 dBFS).
+        self.assertAlmostEqual(compute_rms_dbfs(quiet), raw_db_before, delta=0.01)
+
+        # Hard +18 dB cap on -50 dBFS signal -> max -32 dBFS.
+        very_quiet = _rms_scaled_harmonic_tone(1.0, 180.0, -50.0)
+        capped = normalize_stt_gain(very_quiet, target_dbfs=-20.0, max_gain_db=18.0)
+        self.assertAlmostEqual(compute_rms_dbfs(capped), -32.0, delta=0.3)
+
+        # Loud -14 dBFS signal must not be attenuated.
+        loud = _rms_scaled_harmonic_tone(1.0, 180.0, -14.0)
+        unchanged = normalize_stt_gain(loud, target_dbfs=-20.0, max_gain_db=18.0)
+        self.assertAlmostEqual(compute_rms_dbfs(unchanged), -14.0, delta=0.1)
 
 
 if __name__ == "__main__":
