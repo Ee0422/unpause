@@ -1,0 +1,924 @@
+"""Clean bridge wrapper around the teammate's audio/ 3-stage coaching pipeline.
+
+Preserves 100% of audio/ functionality (Stage 1 VAD/DSP/STT/disfluency,
+Stage 2 10s rolling 4-dimension evaluation, Stage 3 anti-nag policy +
+HalfDuplexEchoGate + TTS) without modifying any file inside audio/.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+import json
+import os
+import queue
+import re
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Iterator
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+DEFAULT_WEB_WHISPER_MODEL = (os.getenv("UNPAUSE_WHISPER_MODEL") or "base.en").strip() or "base.en"
+
+try:
+    from audio.analyzer.scorer import compute_session_score
+    from audio.capture.mic import LiveMicSource, list_input_devices
+    from audio.capture.replay import WavReplaySource
+    from audio.features.disfluency import detect_disfluencies
+    from audio.features.stt import (
+        ChunkedEnglishSTT,
+        DEFAULT_WHISPER_MODEL,
+        VERBATIM_INITIAL_PROMPT,
+    )
+    from audio.feedback.echo_gate import HalfDuplexEchoGate
+    from audio.feedback.policy import CoachingPolicy
+    from audio.feedback.tts import WindowsSapiTTSBackend
+    from audio.main import AudioCoachPipeline, _build_tts
+    from audio.schemas import AudioFrame
+    AUDIO_IMPORTS_OK = True
+except Exception as exc:  # pragma: no cover - surfaced via is_available()
+    AUDIO_IMPORTS_OK = False
+    _AUDIO_IMPORT_ERR = str(exc)
+    VERBATIM_INITIAL_PROMPT = "Um, uh, er, ah, hmm."
+    CoachingPolicy = object  # type: ignore[assignment,misc]
+
+from tts_engine import DEFAULT_VOICE_ID, get_tts_engine  # noqa: E402
+
+
+class _ConfigurableCoachingPolicy(CoachingPolicy):
+    """CoachingPolicy supporting either natural-pause or immediate mid-answer interruption."""
+
+    def __init__(self, *args: Any, interrupt_immediately: bool = False, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.interrupt_immediately = bool(interrupt_immediately)
+
+    def on_vad_frame(
+        self,
+        t_ms: int,
+        is_speech: bool,
+        frame_duration_ms: int = 32,
+        tts: Any = None,
+    ) -> Any:
+        if not self.interrupt_immediately:
+            return super().on_vad_frame(
+                t_ms=t_ms,
+                is_speech=is_speech,
+                frame_duration_ms=frame_duration_ms,
+                tts=tts,
+            )
+
+        if is_speech:
+            self._continuous_silence_ms = 0
+        else:
+            self._continuous_silence_ms += int(frame_duration_ms)
+
+        if self._pending is None:
+            return None
+
+        if (t_ms - self._pending.t_ms) > self.cue_ttl_ms:
+            self._expired_events.append(self._pending)
+            self._pending = None
+            return None
+
+        return self._deliver_pending(t_ms=t_ms, tts=tts)
+
+
+_COMMON_STOPWORDS = frozenset(
+    {
+        "about", "after", "again", "already", "also", "always", "another", "answer",
+        "because", "before", "being", "between", "built", "changed", "could",
+        "describe", "didn", "doing", "during", "every", "experience", "first",
+        "from", "going", "have", "having", "help", "here", "into", "just",
+        "lead", "led", "like", "made", "make", "more", "most", "much", "need",
+        "only", "other", "over", "part", "planned", "project", "really", "same",
+        "share", "some", "something", "team", "tell", "than", "that", "their",
+        "them", "then", "there", "these", "they", "this", "those", "though",
+        "time", "tough", "through", "used", "using", "very", "walk", "want",
+        "wanted", "were", "what", "when", "where", "which", "while", "with",
+        "without", "work", "worked", "would", "your",
+    }
+)
+
+
+def build_domain_initial_prompt(
+    role: str = "",
+    resume_text: str = "",
+    question: str = "",
+    max_chars: int = 260,
+) -> str:
+    """Keep verbatim hesitation prompt while priming Whisper with domain terms."""
+    base = VERBATIM_INITIAL_PROMPT if AUDIO_IMPORTS_OK else "Um, uh, er, ah, hmm."
+    sources = [role or "", question or "", (resume_text or "")[:1400]]
+    seen: set[str] = set()
+    collected: list[str] = []
+
+    def _add(term: str) -> None:
+        cleaned = term.strip(".,:;!?()[]{}\"'`")
+        if len(cleaned) < 2 or cleaned.lower() in seen:
+            return
+        if cleaned.lower() in _COMMON_STOPWORDS:
+            return
+        seen.add(cleaned.lower())
+        collected.append(cleaned)
+
+    # Pass 1: Hyphenated/slashed terms, acronyms, mixed-case & alphanumeric technical tokens.
+    tech_re = re.compile(
+        r"\b(?:[A-Za-z0-9]{1,12}[-/][A-Za-z0-9-]{2,20}"
+        r"|[A-Z][A-Z0-9]{1,10}"
+        r"|[A-Za-z]+[0-9]+[A-Za-z0-9]*"
+        r"|[a-z]+[A-Z][A-Za-z0-9]*)\b"
+    )
+    for src in sources:
+        for match in tech_re.findall(src):
+            _add(match)
+
+    # Pass 2: Key role/question nouns & technical vocabulary.
+    word_re = re.compile(r"\b[A-Za-z][A-Za-z0-9+#.-]{3,24}\b")
+    for src in (role or "", question or ""):
+        for match in word_re.findall(src):
+            _add(match)
+
+    if not collected:
+        return base
+
+    prompt = f"{base} Context terms: "
+    added: list[str] = []
+    for term in collected[:22]:
+        candidate = prompt + ", ".join(added + [term]) + "."
+        if len(candidate) > max_chars:
+            break
+        added.append(term)
+    if not added:
+        return base
+    return prompt + ", ".join(added) + "."
+
+
+class _LockedWhisperModel:
+    """Thread-safe wrapper around one shared faster-whisper WhisperModel instance."""
+
+    def __init__(self, model: Any) -> None:
+        self._model = model
+        self._lock = threading.Lock()
+
+    def transcribe(self, *args: Any, **kwargs: Any) -> tuple[list[Any], Any]:
+        with self._lock:
+            segments, info = self._model.transcribe(*args, **kwargs)
+            return list(segments), info
+
+
+_WHISPER_CACHE_LOCK = threading.Lock()
+_SHARED_WHISPER_MODELS: dict[str, _LockedWhisperModel] = {}
+
+
+def _get_shared_whisper_model(model_size: str) -> _LockedWhisperModel | None:
+    if not AUDIO_IMPORTS_OK:
+        return None
+    key = (model_size or DEFAULT_WEB_WHISPER_MODEL).strip() or DEFAULT_WEB_WHISPER_MODEL
+    with _WHISPER_CACHE_LOCK:
+        cached = _SHARED_WHISPER_MODELS.get(key)
+        if cached is not None:
+            return cached
+        try:
+            from faster_whisper import WhisperModel
+
+            raw = WhisperModel(key, device="cpu", compute_type="int8", cpu_threads=4)
+            wrapped = _LockedWhisperModel(raw)
+            _SHARED_WHISPER_MODELS[key] = wrapped
+            return wrapped
+        except Exception:
+            return None
+
+
+class BrowserAudioSource:
+    """Thread-safe 16 kHz mono int16 PCM AudioSource fed by browser mic chunks."""
+
+    SAMPLE_RATE_HZ = 16000
+    FRAME_MS = 32
+    FRAME_BYTES = 1024  # 16000 * 0.032 * 2 bytes
+
+    def __init__(self, queue_maxsize: int = 512) -> None:
+        self._queue: queue.Queue[bytes | None] = queue.Queue(maxsize=max(16, int(queue_maxsize)))
+        self._stop_event = threading.Event()
+        self._dropped_frames = 0
+        self._buf = bytearray()
+
+    @property
+    def dropped_frames(self) -> int:
+        return self._dropped_frames
+
+    def push_pcm(self, pcm_bytes: bytes) -> None:
+        if self._stop_event.is_set() or not pcm_bytes:
+            return
+        data = bytes(pcm_bytes)
+        try:
+            self._queue.put_nowait(data)
+        except queue.Full:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                pass
+            self._dropped_frames += 1
+            try:
+                self._queue.put_nowait(data)
+            except queue.Full:
+                self._dropped_frames += 1
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            pass
+
+    def frames(self) -> Iterator[AudioFrame]:
+        idx = 0
+        while not self._stop_event.is_set():
+            try:
+                chunk = self._queue.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if chunk is None:
+                break
+            self._buf.extend(chunk)
+            while len(self._buf) >= self.FRAME_BYTES:
+                if self._stop_event.is_set():
+                    break
+                raw = bytes(self._buf[: self.FRAME_BYTES])
+                del self._buf[: self.FRAME_BYTES]
+                yield AudioFrame(
+                    frame_index=idx,
+                    t_ms=idx * self.FRAME_MS,
+                    duration_ms=self.FRAME_MS,
+                    sample_rate_hz=self.SAMPLE_RATE_HZ,
+                    channels=1,
+                    pcm_s16le=raw,
+                    is_gated_tts=False,
+                )
+                idx += 1
+
+
+class BrowserQueueTTSBackend:
+    """TTSBackend that queues spoken cues for unified playback in the browser."""
+
+    def __init__(self, echo_gate: HalfDuplexEchoGate | None = None) -> None:
+        self.echo_gate = echo_gate
+        self._lock = threading.Lock()
+        self._items: deque[dict[str, Any]] = deque(maxlen=24)
+        self._seq = 0
+        self._is_speaking = False
+
+    @property
+    def is_speaking(self) -> bool:
+        return self._is_speaking
+
+    def speak(self, text: str, now_ms: int) -> tuple[int, int]:
+        cleaned = " ".join((text or "").split()).strip()
+        start_ms = int(now_ms)
+        word_count = max(1, len(cleaned.split())) if cleaned else 1
+        end_ms = start_ms + max(700, word_count * 280)
+        if cleaned:
+            with self._lock:
+                self._seq += 1
+                self._items.append(
+                    {
+                        "id": self._seq,
+                        "text": cleaned,
+                        "kind": "cue",
+                        "t_ms": start_ms,
+                    }
+                )
+        return start_ms, end_ms
+
+    def list_recent(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self._items)
+
+    def stop(self) -> None:
+        self._is_speaking = False
+
+
+class _ObservableAudioPipeline(AudioCoachPipeline):
+    """AudioCoachPipeline subclass exposing thread-safe live UI telemetry."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._ui_lock = threading.Lock()
+        self._stt_busy = False
+        self._latest_metrics_dict: dict[str, Any] | None = None
+        self._latest_score_dict: dict[str, Any] | None = None
+        self._latest_disfluency_spans: list[tuple[int, int, str]] = []
+        self._delivered_dicts: list[dict[str, Any]] = []
+
+    def _process_stt_item(self, frame: Any, feats: Any, mean_rms: float) -> None:
+        self._stt_busy = True
+        try:
+            super()._process_stt_item(frame, feats, mean_rms)
+        finally:
+            self._stt_busy = False
+
+    def _handle_hop(self, t_ms: int, feats: Any, tw: Any, mean_rms: float) -> None:
+        super()._handle_hop(t_ms=t_ms, feats=feats, tw=tw, mean_rms=mean_rms)
+        with self._lock:
+            dm = self._metrics_history[-1] if self._metrics_history else None
+            alerts = list(self.policy.delivered_events)
+            score = (
+                compute_session_score(
+                    t_ms=dm.t_ms,
+                    duration_ms=max(dm.t_ms, 1),
+                    metrics_history=self._metrics_history,
+                    alerts=alerts,
+                )
+                if dm is not None
+                else None
+            )
+        spans = [(d.t_ms, d.end_ms, d.kind) for d in getattr(tw, "disfluencies", ())]
+        with self._ui_lock:
+            if dm is not None:
+                self._latest_metrics_dict = dm.to_dict()
+            if score is not None:
+                self._latest_score_dict = score.to_dict()
+            self._latest_disfluency_spans = spans
+
+    def _deliver_if_ready(self, delivered: Any) -> None:
+        super()._deliver_if_ready(delivered)
+        if delivered is not None:
+            with self._ui_lock:
+                self._delivered_dicts.append(delivered.to_dict())
+
+    def snapshot(self) -> dict[str, Any]:
+        words = list(getattr(self.stt, "all_words", ()))
+        t_ms = int(self.current_stream_ms())
+        feats = self._last_feats
+        try:
+            gated_tts = bool(self.echo_gate.is_mic_muted(t_ms))
+        except Exception:
+            gated_tts = False
+
+        with self._ui_lock:
+            metrics = dict(self._latest_metrics_dict) if self._latest_metrics_dict else None
+            score = dict(self._latest_score_dict) if self._latest_score_dict else None
+            spans = list(self._latest_disfluency_spans)
+            alerts = [a.to_dict() for a in self.policy.delivered_events]
+            if len(self._delivered_dicts) > len(alerts):
+                alerts = list(self._delivered_dicts)
+
+        recent = words[-45:]
+        recent_words = []
+        for w in recent:
+            hit_kind = None
+            for fs, fe, kind in spans:
+                if w.end_ms >= fs and w.start_ms <= fe:
+                    hit_kind = kind
+                    break
+            recent_words.append(
+                {
+                    "word": w.word,
+                    "start_ms": int(w.start_ms),
+                    "end_ms": int(w.end_ms),
+                    "probability": round(float(w.probability), 3),
+                    "disfluency": hit_kind,
+                }
+            )
+
+        spoken_cues_queue = (
+            self.tts.list_recent() if hasattr(self.tts, "list_recent") else []
+        )
+
+        full_text = " ".join(w.word for w in words).strip()
+        return {
+            "t_ms": t_ms,
+            "mic": {
+                "is_speech": bool(feats.is_speech) if feats is not None else False,
+                "rms_dbfs": round(float(feats.rms_dbfs), 1) if feats is not None else -60.0,
+                "active_pause_ms": int(feats.active_pause_ms) if feats is not None else 0,
+                "gated_tts": gated_tts,
+            },
+            "metrics": metrics,
+            "session_score": score,
+            "transcript": {
+                "text": full_text,
+                "recent_words": recent_words,
+                "word_count": len(words),
+            },
+            "alerts": alerts,
+            "latest_alert": alerts[-1] if alerts else None,
+            "spoken_cues_queue": spoken_cues_queue,
+        }
+
+
+def export_transcript_json(
+    words: list[Any],
+    output_path: str | Path,
+    duration_ms: int,
+) -> Path:
+    """Export all_words + disfluencies into outputs/transcript.json for ai/fusion.py."""
+    dest = Path(output_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    segments: list[dict[str, Any]] = []
+    if words:
+        cur: list[Any] = [words[0]]
+        for w in words[1:]:
+            gap_ms = int(w.start_ms) - int(cur[-1].end_ms)
+            if gap_ms >= 900 or len(cur) >= 18:
+                segments.append(
+                    {
+                        "id": len(segments),
+                        "start_ms": int(cur[0].start_ms),
+                        "end_ms": int(cur[-1].end_ms),
+                        "text": " ".join(x.word for x in cur).strip(),
+                        "words": [x.to_dict() for x in cur],
+                    }
+                )
+                cur = [w]
+            else:
+                cur.append(w)
+        if cur:
+            segments.append(
+                {
+                    "id": len(segments),
+                    "start_ms": int(cur[0].start_ms),
+                    "end_ms": int(cur[-1].end_ms),
+                    "text": " ".join(x.word for x in cur).strip(),
+                    "words": [x.to_dict() for x in cur],
+                }
+            )
+
+    disfluencies = detect_disfluencies(words, utterance_start_ms=words[0].start_ms if words else 0)
+    events = []
+    for d in disfluencies:
+        etype = "word_repetition" if d.kind == "repetition" else "filler_word"
+        events.append({"t_ms": int(d.t_ms), "type": etype, "value": d.text, "source": "stt"})
+
+    payload = {
+        "meta": {
+            "source": "audio_pipeline_stt",
+            "duration_ms": int(max(0, duration_ms)),
+            "language": "en",
+            "word_count": len(words),
+        },
+        "segments": segments,
+        "events": events,
+    }
+    with dest.open("w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+    return dest
+
+
+class AudioSessionRunner:
+    """Lifecycle manager running AudioCoachPipeline in a background thread."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._pipeline: _ObservableAudioPipeline | None = None
+        self._browser_source: BrowserAudioSource | None = None
+        self._browser_tts_active = False
+        self._interviewer_tts: Any = None
+        self._thread: threading.Thread | None = None
+        self._running = False
+        self._error: str | None = None
+        self._summary: dict[str, Any] | None = None
+        self._mode = "browser"
+        self._tts_choice = "claire"
+        self._whisper_model = DEFAULT_WEB_WHISPER_MODEL if AUDIO_IMPORTS_OK else "base.en"
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._running
+
+    def is_available(self, mode: str = "browser") -> bool:
+        if not AUDIO_IMPORTS_OK:
+            return False
+        try:
+            import faster_whisper  # noqa: F401
+            if mode == "live":
+                import sounddevice  # noqa: F401
+            return True
+        except Exception:
+            return False
+
+    def list_devices(self) -> dict[str, Any]:
+        devices: list[dict[str, Any]] = []
+        if AUDIO_IMPORTS_OK:
+            try:
+                devices = list_input_devices()
+            except Exception:
+                devices = []
+        fixtures_dir = Path(REPO_ROOT) / "audio" / "eval" / "fixtures"
+        fixtures = (
+            sorted(str(p.relative_to(REPO_ROOT)).replace("\\", "/") for p in fixtures_dir.glob("*.wav"))
+            if fixtures_dir.exists()
+            else []
+        )
+        return {
+            "ok": True,
+            "available": self.is_available(),
+            "devices": devices,
+            "fixtures": fixtures,
+        }
+
+    def start(
+        self,
+        *,
+        device: int | None = None,
+        tts: str = DEFAULT_VOICE_ID,
+        whisper_model: str | None = None,
+        mode: str = "browser",
+        wav_path: str | None = None,
+        interviewer_voice: bool = True,
+        spoken_delivery_cues: bool = True,
+        cue_timing: str = "natural",
+        role: str = "",
+        resume_text: str = "",
+        question: str = "",
+        output_path: str | Path = "outputs/audio_features.json",
+    ) -> dict[str, Any]:
+        if not self.is_available(mode=mode):
+            return {"ok": False, "error": "Speech recognition dependencies unavailable."}
+
+        self.stop(export_transcript=False)
+
+        resolved_model = (whisper_model or DEFAULT_WEB_WHISPER_MODEL).strip() or DEFAULT_WEB_WHISPER_MODEL
+        initial_prompt = build_domain_initial_prompt(
+            role=role,
+            resume_text=resume_text,
+            question=question,
+        )
+        shared_model = _get_shared_whisper_model(resolved_model)
+        stt_kwargs: dict[str, Any] = {
+            "model_size": resolved_model,
+            "initial_prompt": initial_prompt,
+            "model": shared_model,
+        }
+        if mode == "browser":
+            # Faster hop cadence for snappier Live Notes without touching audio/ defaults.
+            stt_kwargs["hop_ms"] = 1200
+            stt_kwargs["right_lookahead_ms"] = 300
+        stt = ChunkedEnglishSTT(**stt_kwargs)
+
+        echo_gate = HalfDuplexEchoGate(tail_guard_ms=400)
+        pipeline = _ObservableAudioPipeline(
+            vad_backend="auto",
+            whisper_model=resolved_model,
+            stt=stt,
+            echo_gate=echo_gate,
+            async_stt=True,
+            quiet=True,
+        )
+        pipeline.policy = _ConfigurableCoachingPolicy(
+            interrupt_immediately=(str(cue_timing).strip().lower() == "immediate")
+        )
+
+        browser_source: BrowserAudioSource | None = None
+        interviewer_tts = None
+        if mode == "browser":
+            delivery_tts = str(tts or DEFAULT_VOICE_ID)
+            if delivery_tts != "device":
+                get_tts_engine().prewarm_cues(delivery_tts)
+            pipeline.tts = (
+                BrowserQueueTTSBackend(echo_gate=echo_gate)
+                if spoken_delivery_cues
+                else _build_tts(
+                    tts_choice="mock",
+                    echo_gate=echo_gate,
+                    clock_ms_fn=pipeline.current_stream_ms,
+                    piper_model=None,
+                )
+            )
+            browser_source = BrowserAudioSource()
+            source: Any = browser_source
+        else:
+            delivery_tts = tts if spoken_delivery_cues and tts in ("sapi", "mock", "piper") else "mock"
+            try:
+                pipeline.tts = _build_tts(
+                    tts_choice=delivery_tts,
+                    echo_gate=echo_gate,
+                    clock_ms_fn=pipeline.current_stream_ms,
+                    piper_model=None,
+                )
+            except Exception:
+                delivery_tts = "mock"
+                pipeline.tts = _build_tts(
+                    tts_choice="mock",
+                    echo_gate=echo_gate,
+                    clock_ms_fn=pipeline.current_stream_ms,
+                    piper_model=None,
+                )
+
+            if interviewer_voice and tts != "mock":
+                try:
+                    interviewer_tts = WindowsSapiTTSBackend(
+                        echo_gate=echo_gate,
+                        rate=1,
+                        clock_ms_fn=pipeline.current_stream_ms,
+                        subprocess_timeout_s=18.0,
+                    )
+                except Exception:
+                    interviewer_tts = None
+
+            try:
+                if mode == "replay":
+                    if not wav_path:
+                        return {"ok": False, "error": "wav_path is required for replay mode."}
+                    source = WavReplaySource(wav_path=wav_path, realtime=True)
+                else:
+                    source = LiveMicSource(device=device)
+            except Exception as exc:
+                return {"ok": False, "error": f"Could not open audio source: {exc}"}
+
+        out_abs = Path(REPO_ROOT) / output_path if not os.path.isabs(str(output_path)) else Path(output_path)
+
+        with self._lock:
+            self._pipeline = pipeline
+            self._browser_source = browser_source
+            self._browser_tts_active = False
+            self._interviewer_tts = interviewer_tts
+            self._running = True
+            self._error = None
+            self._summary = None
+            self._mode = mode
+            self._tts_choice = delivery_tts
+            self._whisper_model = resolved_model
+
+        def _worker() -> None:
+            try:
+                res = pipeline.run(source=source, output_path=out_abs)
+                with self._lock:
+                    self._summary = res
+            except Exception as exc:
+                with self._lock:
+                    self._error = str(exc)
+            finally:
+                with self._lock:
+                    self._running = False
+
+        thread = threading.Thread(target=_worker, name="unpause-audio-coach", daemon=True)
+        with self._lock:
+            self._thread = thread
+        thread.start()
+
+        # Brief wait to catch immediate mic-open errors cleanly.
+        time.sleep(0.15)
+        with self._lock:
+            err = self._error
+            running = self._running
+        if err and not running:
+            return {"ok": False, "error": err}
+
+        return {
+            "ok": True,
+            "running": True,
+            "mode": mode,
+            "tts": delivery_tts,
+            "interviewer_tts": interviewer_tts is not None,
+            "whisper_model": resolved_model,
+            "device": device,
+        }
+
+    def update_stt_context(
+        self,
+        *,
+        role: str = "",
+        resume_text: str = "",
+        question: str = "",
+    ) -> None:
+        with self._lock:
+            pipeline = self._pipeline
+        if pipeline is None:
+            return
+        pipeline.stt.initial_prompt = build_domain_initial_prompt(
+            role=role,
+            resume_text=resume_text,
+            question=question,
+        )
+
+    def speak_interviewer(self, text: str) -> bool:
+        """Speak an interviewer question/follow-up aloud through HalfDuplexEchoGate."""
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return False
+        with self._lock:
+            tts_backend = self._interviewer_tts
+            pipeline = self._pipeline
+        if tts_backend is None or pipeline is None:
+            return False
+        try:
+            tts_backend.speak(cleaned, pipeline.current_stream_ms())
+            return True
+        except Exception:
+            return False
+
+    def push_browser_audio(self, pcm_bytes: bytes, *, tts_playing: bool = False) -> bool:
+        with self._lock:
+            src = self._browser_source
+            pipeline = self._pipeline
+            prev_tts = self._browser_tts_active
+            self._browser_tts_active = bool(tts_playing)
+        if src is None or pipeline is None:
+            return False
+
+        now_ms = int(pipeline.current_stream_ms())
+        if tts_playing and not prev_tts:
+            try:
+                pipeline.echo_gate.on_tts_start(now_ms)
+            except Exception:
+                pass
+        elif not tts_playing and prev_tts:
+            try:
+                pipeline.echo_gate.on_tts_end(now_ms)
+            except Exception:
+                pass
+
+        if pcm_bytes:
+            src.push_pcm(pcm_bytes)
+        return True
+
+    def wait_for_stt_flush(self, max_wait_s: float = 6.5) -> int:
+        """Drain queued PCM, capture true audio end_ms, and flush STT tail."""
+        with self._lock:
+            pipeline = self._pipeline
+            src = self._browser_source
+        if pipeline is None:
+            return 0
+        if src is not None:
+            drain_deadline = time.monotonic() + 0.8
+            while time.monotonic() < drain_deadline and not src._queue.empty():
+                time.sleep(0.03)
+            time.sleep(0.06)
+        turn_audio_end_ms = int(pipeline.current_stream_ms())
+        # Push ~2.2s of trailing silence in browser mode so ChunkedEnglishSTT crosses its
+        # hop_ms (2000ms) + lookahead (500ms) cleanly without clipping the end of an answer.
+        if src is not None:
+            src.push_pcm(b"\x00" * int(16000 * 2 * 2.2))
+        deadline = time.monotonic() + max(0.5, float(max_wait_s))
+        time.sleep(0.2)
+        last_count = len(getattr(pipeline.stt, "all_words", ()))
+        stable_since = time.monotonic()
+        while time.monotonic() < deadline:
+            src_empty = True if src is None else src._queue.empty()
+            stt_q = getattr(pipeline, "_stt_queue", None)
+            q_size = stt_q.qsize() if stt_q is not None else 0
+            busy = bool(getattr(pipeline, "_stt_busy", False))
+            cur_count = len(getattr(pipeline.stt, "all_words", ()))
+            if cur_count != last_count or busy or q_size > 0 or not src_empty:
+                if cur_count != last_count:
+                    last_count = cur_count
+                stable_since = time.monotonic()
+            elif (time.monotonic() - stable_since) >= 0.25:
+                break
+            time.sleep(0.08)
+        return turn_audio_end_ms
+
+    def current_t_ms(self) -> int:
+        with self._lock:
+            pipeline = self._pipeline
+        return int(pipeline.current_stream_ms()) if pipeline is not None else 0
+
+    def get_turn_slice(self, start_ms: int, end_ms: int | None = None) -> dict[str, Any]:
+        """Slice spoken words, fillers, WPM, and pauses for a single answer turn."""
+        with self._lock:
+            pipeline = self._pipeline
+        if pipeline is None:
+            return {
+                "answer_text": "",
+                "word_count": 0,
+                "fillers_count": 0,
+                "wpm": None,
+                "longest_pause_ms": 0,
+                "start_ms": int(start_ms),
+                "end_ms": int(end_ms or start_ms),
+            }
+
+        now_ms = int(end_ms if end_ms is not None else pipeline.current_stream_ms())
+        word_end_bound = now_ms + (350 if end_ms is not None else 0)
+        words = [
+            w for w in getattr(pipeline.stt, "all_words", ())
+            if int(w.end_ms) >= int(start_ms) and int(w.start_ms) <= word_end_bound
+        ]
+        answer_text = " ".join(w.word for w in words).strip()
+        wc = len(words)
+        disfluencies = detect_disfluencies(words, utterance_start_ms=words[0].start_ms if words else start_ms)
+        fillers_count = len(disfluencies)
+
+        dur_s = max(1.0, (now_ms - int(start_ms)) / 1000.0)
+        wpm = round((wc / dur_s) * 60.0, 1) if wc >= 4 else None
+
+        pauses = [
+            int(p.duration_ms)
+            for p in getattr(pipeline.extractor, "pauses", ())
+            if int(p.end_ms) >= int(start_ms) and int(p.start_ms) <= now_ms
+        ]
+        longest_pause_ms = max(pauses, default=0)
+
+        return {
+            "answer_text": answer_text,
+            "word_count": wc,
+            "fillers_count": fillers_count,
+            "wpm": wpm,
+            "longest_pause_ms": longest_pause_ms,
+            "start_ms": int(start_ms),
+            "end_ms": now_ms,
+        }
+
+    def poll(self) -> dict[str, Any]:
+        with self._lock:
+            pipeline = self._pipeline
+            running = self._running
+            err = self._error
+            tts_choice = self._tts_choice
+            whisper_model = self._whisper_model
+            mode = self._mode
+
+        if pipeline is None:
+            return {
+                "ok": True,
+                "running": False,
+                "error": err,
+                "mode": mode,
+                "tts": tts_choice,
+                "whisper_model": whisper_model,
+                "t_ms": 0,
+                "mic": {"is_speech": False, "rms_dbfs": -60.0, "active_pause_ms": 0, "gated_tts": False},
+                "metrics": None,
+                "session_score": None,
+                "transcript": {"text": "", "recent_words": [], "word_count": 0},
+                "alerts": [],
+                "latest_alert": None,
+                "spoken_cues_queue": [],
+            }
+
+        snap = pipeline.snapshot()
+        return {
+            "ok": True,
+            "running": running,
+            "error": err,
+            "mode": mode,
+            "tts": tts_choice,
+            "whisper_model": whisper_model,
+            **snap,
+        }
+
+    def stop(
+        self,
+        *,
+        export_transcript: bool = True,
+        transcript_output_path: str | Path = "outputs/transcript.json",
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            pipeline = self._pipeline
+            browser_source = self._browser_source
+            thread = self._thread
+            interviewer_tts = self._interviewer_tts
+            self._browser_source = None
+            self._browser_tts_active = False
+            self._interviewer_tts = None
+        if browser_source is not None:
+            try:
+                browser_source.stop()
+            except Exception:
+                pass
+        if interviewer_tts is not None:
+            try:
+                interviewer_tts.stop()
+            except Exception:
+                pass
+        if pipeline is None:
+            return None
+
+        pipeline.request_stop()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=18.0)
+
+        snap = pipeline.snapshot()
+        words = list(getattr(pipeline.stt, "all_words", ()))
+        transcript_path_str: str | None = None
+        if export_transcript:
+            dest = (
+                Path(REPO_ROOT) / transcript_output_path
+                if not os.path.isabs(str(transcript_output_path))
+                else Path(transcript_output_path)
+            )
+            export_transcript_json(words=words, output_path=dest, duration_ms=snap["t_ms"])
+            transcript_path_str = str(dest)
+
+        with self._lock:
+            summary = self._summary
+            err = self._error
+            self._running = False
+
+        return {
+            "ok": err is None,
+            "error": err,
+            "summary": summary,
+            "session_score": (summary or {}).get("session_score") or snap.get("session_score"),
+            "latest_metrics": snap.get("metrics"),
+            "alerts": (summary or {}).get("alerts") or snap.get("alerts", []),
+            "transcript_text": snap["transcript"]["text"],
+            "word_count": snap["transcript"]["word_count"],
+            "transcript_path": transcript_path_str,
+        }

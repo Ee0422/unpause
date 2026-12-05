@@ -1,0 +1,462 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+
+export type PracticePhase = "setup" | "live" | "review";
+
+export interface ExpressionState {
+  state: "smile" | "distress" | "neutral";
+  smile: number | null;
+  distress: number | null;
+  neutral: number | null;
+  escalated?: boolean;
+  adapted?: boolean;
+}
+
+export interface GazeState {
+  away: boolean;
+  direction?: "center" | "left" | "right" | "down" | "up" | "off-frame";
+  away_duration_s?: number;
+}
+
+export interface FirstImpression {
+  headline: string;
+  note: string;
+  ready: boolean;
+  details?: {
+    garment?: string | null;
+    palette?: string;
+    grooming?: string;
+  };
+}
+
+export interface ReviewMoment {
+  t_ms: number;
+  time_label: string;
+  segment: string;
+  kind: "concern" | "strength";
+  headline: string;
+  note: string;
+}
+
+export interface ReviewImprovement {
+  title: string;
+  interviewer_note: string;
+  next_move: string;
+}
+
+export interface VideoInterviewerReview {
+  overall_impression: string;
+  first_impression: FirstImpression | null;
+  strengths: string[];
+  improvements: ReviewImprovement[];
+  timeline_moments: ReviewMoment[];
+  stats: {
+    session_duration_s: number;
+    observed_duration_s: number;
+    eye_contact_pct: number | null;
+    composed_pct: number | null;
+  };
+}
+
+interface FrameResponse {
+  ok: boolean;
+  offline?: boolean;
+  calibrating?: boolean;
+  adapted?: boolean;
+  face_detected?: boolean;
+  expression?: ExpressionState | null;
+  gaze?: GazeState | null;
+}
+
+interface VideoCoachCameraProps {
+  sessionId: string;
+  phase: PracticePhase;
+  segmentLabel: string;
+  enabled: boolean;
+  interviewerSpeaking?: boolean;
+  bridgeStatus: "checking" | "online" | "offline";
+  onBridgeOffline?: () => void;
+  onRetryBridge?: () => void;
+}
+
+function clampPct(v: number | null | undefined) {
+  if (v === null || v === undefined || Number.isNaN(v)) return 0;
+  return Math.max(0, Math.min(100, Math.round(v * 100)));
+}
+
+function formatGazeLabel(gaze: GazeState | null | undefined) {
+  if (!gaze || !gaze.away || gaze.direction === "center") return "On camera";
+  switch (gaze.direction) {
+    case "down":
+      return "Looking down";
+    case "up":
+      return "Looking up";
+    case "left":
+      return "Looking left";
+    case "right":
+      return "Looking right";
+    case "off-frame":
+      return "Out of frame";
+    default:
+      return "Looking away";
+  }
+}
+
+export default function VideoCoachCamera({
+  sessionId,
+  phase,
+  segmentLabel,
+  enabled,
+  interviewerSpeaking = false,
+  bridgeStatus,
+  onBridgeOffline,
+  onRetryBridge,
+}: VideoCoachCameraProps) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const inFlightRef = useRef(false);
+
+  const [camStatus, setCamStatus] = useState<"starting" | "ready" | "paused" | "error">("starting");
+  const [camError, setCamError] = useState<string | null>(null);
+  const [showDetails, setShowDetails] = useState(false);
+  const [checkingPre, setCheckingPre] = useState(false);
+  const [preCheck, setPreCheck] = useState<FirstImpression | null>(null);
+  const [preCheckError, setPreCheckError] = useState<string | null>(null);
+  const [hud, setHud] = useState<FrameResponse | null>(null);
+
+  const stopCamera = useCallback(() => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+  }, []);
+
+  const startCamera = useCallback(async () => {
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+      setCamStatus("error");
+      setCamError("Camera is unavailable in this browser.");
+      return;
+    }
+    stopCamera();
+    setCamStatus("starting");
+    setCamError(null);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "user" },
+        audio: false,
+      });
+      streamRef.current = stream;
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        await videoRef.current.play().catch(() => {});
+      }
+      setCamStatus("ready");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Could not access your camera.";
+      setCamStatus("error");
+      setCamError(msg);
+    }
+  }, [stopCamera]);
+
+  useEffect(() => {
+    if (enabled) {
+      startCamera();
+    } else {
+      stopCamera();
+      setCamStatus("paused");
+    }
+    return () => {
+      stopCamera();
+    };
+  }, [enabled, startCamera, stopCamera]);
+
+  useEffect(() => {
+    if (phase === "live") {
+      setPreCheck(null);
+      setPreCheckError(null);
+    } else if (phase === "setup") {
+      setHud(null);
+    }
+  }, [phase]);
+
+  const captureJpegBlob = useCallback((): Promise<Blob | null> => {
+    const video = videoRef.current;
+    if (!video || video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+      return Promise.resolve(null);
+    }
+    if (!canvasRef.current) {
+      canvasRef.current = document.createElement("canvas");
+    }
+    const canvas = canvasRef.current;
+    const targetW = Math.min(640, video.videoWidth);
+    const targetH = Math.max(1, Math.round((video.videoHeight / video.videoWidth) * targetW));
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return Promise.resolve(null);
+    ctx.save();
+    ctx.translate(targetW, 0);
+    ctx.scale(-1, 1);
+    ctx.drawImage(video, 0, 0, targetW, targetH);
+    ctx.restore();
+
+    return new Promise((resolve) => {
+      canvas.toBlob((blob) => resolve(blob), "image/jpeg", 0.72);
+    });
+  }, []);
+
+  // Quietly observe video frames during live interview.
+  useEffect(() => {
+    if (!enabled || phase !== "live" || camStatus !== "ready" || bridgeStatus !== "online") return;
+
+    let cancelled = false;
+    const tick = async () => {
+      if (cancelled || inFlightRef.current) return;
+      inFlightRef.current = true;
+      try {
+        const blob = await captureJpegBlob();
+        if (!blob || cancelled) return;
+        const res = await fetch("/api/video-coach/frame", {
+          method: "POST",
+          headers: {
+            "Content-Type": "image/jpeg",
+            "X-Session-Id": sessionId,
+            "X-Coach-Segment": segmentLabel,
+            "X-Coach-Observing": "1",
+          },
+          body: blob,
+        });
+        const data: FrameResponse = await res.json();
+        if (cancelled) return;
+        if (data.offline) {
+          onBridgeOffline?.();
+          return;
+        }
+        if (data.ok) {
+          setHud(data);
+        }
+      } catch {
+        // Ignore transient frame failures.
+      } finally {
+        inFlightRef.current = false;
+      }
+    };
+
+    const id = setInterval(tick, 250);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [enabled, phase, segmentLabel, sessionId, camStatus, bridgeStatus, captureJpegBlob, onBridgeOffline]);
+
+  const runFramingCheck = useCallback(async () => {
+    if (checkingPre || bridgeStatus !== "online" || camStatus !== "ready") return;
+    setCheckingPre(true);
+    setPreCheckError(null);
+    try {
+      const blob = await captureJpegBlob();
+      const headers: Record<string, string> = { "X-Session-Id": sessionId };
+      if (blob) {
+        headers["Content-Type"] = "image/jpeg";
+      }
+      const res = await fetch("/api/video-coach/outfit-check", {
+        method: "POST",
+        headers,
+        body: blob || undefined,
+      });
+      const data = await res.json();
+      if (data?.offline) {
+        onBridgeOffline?.();
+        return;
+      }
+      if (!data?.ok) {
+        setPreCheckError(data?.error || "Could not check framing right now.");
+        return;
+      }
+      if (data.first_impression) {
+        setPreCheck(data.first_impression);
+      }
+    } catch {
+      setPreCheckError("Framing check failed. Please try again.");
+    } finally {
+      setCheckingPre(false);
+    }
+  }, [checkingPre, bridgeStatus, camStatus, sessionId, captureJpegBlob, onBridgeOffline]);
+
+  const toggleCameraPause = useCallback(() => {
+    if (camStatus === "ready") {
+      stopCamera();
+      setCamStatus("paused");
+    } else {
+      startCamera();
+    }
+  }, [camStatus, stopCamera, startCamera]);
+
+  // Hidden developer shortcut D to inspect calibrated live signals if needed.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || (e.target as HTMLElement | null)?.isContentEditable) {
+        return;
+      }
+      if (e.key === "d" || e.key === "D") {
+        setShowDetails((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  if (!enabled) {
+    return (
+      <div className="room-camera room-camera-plain vc-camera" aria-label="Voice-only session">
+        <div className="vc-cam-fallback">
+          <p className="vc-cam-fallback-title">Camera off</p>
+          <p className="vc-cam-fallback-sub">
+            Voice-only practice. Your answers, follow-ups, and debrief work in full.
+          </p>
+          {bridgeStatus === "offline" && onRetryBridge && (
+            <button type="button" className="vc-btn" onClick={onRetryBridge}>
+              Retry connection
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  const expr = hud?.expression;
+  const gaze = hud?.gaze;
+  const gazeDrifting =
+    phase === "live" && !interviewerSpeaking && Boolean(gaze?.away && (gaze.away_duration_s ?? 0) >= 1.5);
+
+  const statusText = (() => {
+    if (bridgeStatus === "offline") return "Offline";
+    if (bridgeStatus === "checking") return "Connecting…";
+    if (phase === "setup") return "Ready";
+    if (phase === "review") return "Complete";
+    if (interviewerSpeaking) return "Interviewer speaking";
+    if (gazeDrifting) return formatGazeLabel(gaze);
+    return "Listening";
+  })();
+
+  const statusDotClass =
+    bridgeStatus !== "online"
+      ? "vc-dot-off"
+      : phase === "setup" || phase === "review"
+        ? "vc-dot-idle"
+        : interviewerSpeaking
+          ? "vc-dot-cal"
+          : gazeDrifting
+            ? "vc-dot-warn"
+            : "vc-dot-live";
+
+  return (
+    <div className="room-camera room-camera-plain vc-camera" aria-label="Interview camera">
+      <video
+        ref={videoRef}
+        className="vc-video"
+        autoPlay
+        playsInline
+        muted
+        style={{ opacity: camStatus === "ready" ? 1 : 0 }}
+      />
+
+      {camStatus !== "ready" && (
+        <div className="vc-cam-fallback">
+          <p className="vc-cam-fallback-title">
+            {camStatus === "starting"
+              ? "Opening camera…"
+              : camStatus === "paused"
+                ? "Camera paused"
+                : "Camera unavailable"}
+          </p>
+          {camError && <p className="vc-cam-fallback-sub">{camError}</p>}
+          {camStatus !== "starting" && (
+            <button type="button" className="vc-btn" onClick={startCamera}>
+              {camStatus === "paused" ? "Resume" : "Retry"}
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Minimal top bar */}
+      <div className="vc-topbar">
+        <span className="vc-pill vc-status-pill">
+          <span className={`vc-dot ${statusDotClass}`} aria-hidden="true" />
+          {statusText}
+        </span>
+
+        <div className="vc-actions">
+          {phase === "setup" && bridgeStatus === "online" && camStatus === "ready" && (
+            <button
+              type="button"
+              className="vc-btn"
+              onClick={runFramingCheck}
+              disabled={checkingPre}
+            >
+              {checkingPre ? "Checking…" : "Check framing"}
+            </button>
+          )}
+          <button type="button" className="vc-btn" onClick={toggleCameraPause}>
+            {camStatus === "ready" ? "Pause" : "Resume"}
+          </button>
+        </div>
+      </div>
+
+      {/* Hidden-by-default signal inspector (toggle with D key) */}
+      {showDetails && bridgeStatus === "online" && phase === "live" && (
+        <div className="vc-panel">
+          <div className="vc-bars">
+            {(["smile", "distress", "neutral"] as const).map((key) => {
+              const pct = clampPct(expr?.[key]);
+              const active = expr?.state === key;
+              return (
+                <div key={key} className={`vc-bar-row${active ? " active" : ""}`}>
+                  <span className="vc-bar-label">
+                    {key}
+                    {active ? " *" : ""}
+                  </span>
+                  <div className="vc-bar-track">
+                    <div className={`vc-bar-fill vc-bar-${key}`} style={{ width: `${pct}%` }} />
+                  </div>
+                </div>
+              );
+            })}
+            <div className="vc-debug-meta">
+              <span>{formatGazeLabel(gaze)}</span>
+              <span>{hud?.adapted ? "Calibrated" : "Calibrating"}</span>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Framing & presentation check result (Setup only) */}
+      {phase === "setup" && (preCheck || preCheckError) && (
+        <div className="vc-precheck">
+          <div className="vc-precheck-head">
+            <strong>{preCheckError ? "Framing check" : preCheck?.headline}</strong>
+            <button
+              type="button"
+              className="vc-link-btn"
+              onClick={() => {
+                setPreCheck(null);
+                setPreCheckError(null);
+              }}
+            >
+              Close
+            </button>
+          </div>
+          <p className="vc-precheck-note">{preCheckError || preCheck?.note}</p>
+        </div>
+      )}
+    </div>
+  );
+}
