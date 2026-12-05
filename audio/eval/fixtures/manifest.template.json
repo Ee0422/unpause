@@ -1,0 +1,177 @@
+{
+  "schema_version": "1.0.0",
+  "config": {
+    "whisper_model": "tiny.en",
+    "supported_whisper_models": ["tiny.en", "base.en"],
+    "clarity_word_confidence_fail": 0.5,
+    "clarity_word_confidence_optimal": 0.75
+  },
+  "audio_format": {
+    "sample_rate_hz": 16000,
+    "channels": 1,
+    "sample_width_bytes": 2,
+    "encoding": "pcm_s16le"
+  },
+  "acceptance_gates": {
+    "max_rtf_cpu": 0.5,
+    "max_dsp_telemetry_latency_ms": 500,
+    "max_analysis_latency_ms": 50,
+    "wpm_abs_error_max": 12.0,
+    "filler_precision_min": 0.85,
+    "filler_recall_min": 0.8,
+    "grammatical_so_false_positive_max": 0,
+    "pause_timestamp_tolerance_ms": 250,
+    "pause_duration_tolerance_ms": 250,
+    "baseline_false_positive_alerts_max": 0,
+    "silence_false_positive_alerts_max": 0,
+    "silence_whisper_hallucination_words_max": 0
+  },
+  "fixtures": [
+    {
+      "id": "baseline_steady",
+      "filename": "baseline_steady.wav",
+      "duration_ms": 18000,
+      "description": "Steady conversational English at ~145 WPM (target 135-155 WPM), clear articulation, steady loudness and intonation, minimal/no fillers, natural short breaths (<500 ms).",
+      "reference_transcript": "Last quarter our team migrated the checkout queue to idempotent consumers so duplicate webhook retries never charged customers twice. After rolling out the worker pool and monitoring dead-letter depth for two weeks, p99 latency dropped by thirty-five percent.",
+      "reference_wpm": 145.0,
+      "target_wpm_range": [135.0, 155.0],
+      "expected_fillers": [],
+      "control_non_fillers": [
+        {
+          "t_ms": 6200,
+          "text": "so",
+          "context": "idempotent consumers so duplicate webhook retries"
+        }
+      ],
+      "expected_pauses": [],
+      "expected_steadiness_events": [],
+      "expected_alert_dimensions": [],
+      "expected_reason_codes": [],
+      "min_alerts": 0,
+      "max_alerts": 0,
+      "max_whisper_hallucinations": null
+    },
+    {
+      "id": "rushed_pace",
+      "filename": "rushed_pace.wav",
+      "duration_ms": 18000,
+      "description": "Sustained rapid English delivery (>185 WPM, target ~198 WPM) across the full clip without long pauses.",
+      "reference_transcript": "When we benchmarked the ingestion service under synthetic peak load we noticed thread pool exhaustion inside the serializer layer so we replaced the blocking JSON parser with streaming buffers batched database writes every two hundred milliseconds eliminated lock contention across partitions and kept tail latency flat throughout the entire stress test.",
+      "reference_wpm": 198.0,
+      "target_wpm_range": [185.0, 220.0],
+      "expected_fillers": [],
+      "control_non_fillers": [
+        {
+          "t_ms": 5900,
+          "text": "so",
+          "context": "serializer layer so we replaced"
+        }
+      ],
+      "expected_pauses": [],
+      "expected_steadiness_events": [],
+      "expected_alert_dimensions": ["pace"],
+      "expected_reason_codes": ["pace_too_fast"],
+      "min_alerts": 1,
+      "max_alerts": 2
+    },
+    {
+      "id": "filler_heavy",
+      "filename": "filler_heavy.wav",
+      "duration_ms": 20000,
+      "description": "English explanation containing deliberate vocalized fillers ('um', 'uh'), clause-initial hesitation 'so', and grammatical control phrases ('so that', 'so fast') to verify precision and contextual filtering.",
+      "reference_transcript": "So, um, when we deployed the cache layer, uh, it ran so fast during staging, um, that we missed a race condition. So, uh, we added distributed locks so that concurrent writers could not overwrite newer records.",
+      "reference_wpm": 132.0,
+      "target_wpm_range": [115.0, 150.0],
+      "expected_fillers": [
+        { "t_ms": 200, "text": "so", "kind": "contextual_so" },
+        { "t_ms": 800, "text": "um", "kind": "filler" },
+        { "t_ms": 4600, "text": "uh", "kind": "filler" },
+        { "t_ms": 8400, "text": "um", "kind": "filler" },
+        { "t_ms": 11800, "text": "so", "kind": "contextual_so" },
+        { "t_ms": 12400, "text": "uh", "kind": "filler" }
+      ],
+      "control_non_fillers": [
+        {
+          "t_ms": 6200,
+          "text": "so",
+          "context": "ran so fast during staging"
+        },
+        {
+          "t_ms": 15200,
+          "text": "so that",
+          "context": "distributed locks so that concurrent writers"
+        }
+      ],
+      "expected_pauses": [],
+      "expected_steadiness_events": [],
+      "expected_alert_dimensions": ["fluency"],
+      "expected_reason_codes": ["fluency_filler_spike"],
+      "min_alerts": 1,
+      "max_alerts": 2
+    },
+    {
+      "id": "long_pauses",
+      "filename": "long_pauses.wav",
+      "duration_ms": 20000,
+      "description": "Normal-pace English containing two deliberate mid-speech silent pauses (1.8 s and 2.6 s) to verify VAD pause timestamp and duration accuracy plus fluency pause triggering.",
+      "reference_transcript": "To handle failover cleanly we first drained active connections from the primary node. After waiting for replication lag to hit zero we promoted the standby replica and updated service discovery.",
+      "reference_wpm": 118.0,
+      "target_wpm_range": [95.0, 140.0],
+      "expected_fillers": [],
+      "control_non_fillers": [],
+      "expected_pauses": [
+        { "start_ms": 5400, "end_ms": 7200, "duration_ms": 1800 },
+        { "start_ms": 12200, "end_ms": 14800, "duration_ms": 2600 }
+      ],
+      "expected_steadiness_events": [],
+      "expected_alert_dimensions": ["fluency"],
+      "expected_reason_codes": ["fluency_long_pause"],
+      "min_alerts": 1,
+      "max_alerts": 2
+    },
+    {
+      "id": "unsteady_voice",
+      "filename": "unsteady_voice.wav",
+      "duration_ms": 18000,
+      "description": "English speech at normal pace with deliberate >=10 dB loudness fade-outs and/or erratic >6.5 semitone pitch swings across voiced segments.",
+      "reference_transcript": "When the regional outage started our alerting pipeline stayed online, though the fallback queue dropped half its volume before operators noticed and manually rerouted traffic to the secondary cluster.",
+      "reference_wpm": 138.0,
+      "target_wpm_range": [120.0, 160.0],
+      "expected_fillers": [],
+      "control_non_fillers": [],
+      "expected_pauses": [],
+      "expected_steadiness_events": [
+        {
+          "t_ms": 6000,
+          "end_ms": 14000,
+          "kind": "rms_drop_or_pitch_swing",
+          "min_rms_drop_db": 9.0,
+          "min_pitch_std_semitones": 5.5
+        }
+      ],
+      "expected_alert_dimensions": ["steadiness"],
+      "expected_reason_codes": ["steadiness_volume_drop", "steadiness_pitch_erratic"],
+      "min_alerts": 1,
+      "max_alerts": 2
+    },
+    {
+      "id": "silence_noise",
+      "filename": "silence_noise.wav",
+      "duration_ms": 15000,
+      "description": "Ambient room noise floor only (-45 to -55 dBFS, zero English speech). Must produce zero Whisper hallucinations and zero alerts.",
+      "reference_transcript": "",
+      "reference_wpm": 0.0,
+      "target_wpm_range": [0.0, 0.0],
+      "expected_word_count": 0,
+      "expected_fillers": [],
+      "control_non_fillers": [],
+      "expected_pauses": [],
+      "expected_steadiness_events": [],
+      "expected_alert_dimensions": [],
+      "expected_reason_codes": [],
+      "min_alerts": 0,
+      "max_alerts": 0,
+      "max_whisper_hallucinations": 0
+    }
+  ]
+}

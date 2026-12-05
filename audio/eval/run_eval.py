@@ -1,0 +1,425 @@
+"""Offline deterministic .wav evaluation harness for Stage 1 (`audio/eval/run_eval.py`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+import wave
+from pathlib import Path
+from typing import Any
+
+from audio.features.disfluency import detect_disfluencies, normalize_token
+from audio.features.dsp import AcousticFeatureExtractor
+from audio.features.stt import ChunkedEnglishSTT, DEFAULT_WHISPER_MODEL
+from audio.features.vad import VadBackendName, VoiceActivityDetector
+from audio.schemas import AcousticFeatures, AudioFrame, DisfluencyHit
+
+SAMPLE_RATE_HZ = 16000
+CHANNELS = 1
+SAMPLE_WIDTH_BYTES = 2
+DEFAULT_FRAME_MS = 32
+
+
+def load_wav_frames(wav_path: Path, frame_ms: int = DEFAULT_FRAME_MS) -> tuple[list[AudioFrame], int]:
+    """Read a 16 kHz mono 16-bit PCM .wav file and slice it into 32 ms AudioFrames."""
+    if not wav_path.exists():
+        raise FileNotFoundError(f"WAV fixture not found: {wav_path}")
+
+    with wave.open(str(wav_path), "rb") as wf:
+        if wf.getframerate() != SAMPLE_RATE_HZ:
+            raise ValueError(
+                f"{wav_path}: sample rate must be {SAMPLE_RATE_HZ} Hz, got {wf.getframerate()} Hz"
+            )
+        if wf.getnchannels() != CHANNELS:
+            raise ValueError(
+                f"{wav_path}: channels must be {CHANNELS} (mono), got {wf.getnchannels()}"
+            )
+        if wf.getsampwidth() != SAMPLE_WIDTH_BYTES:
+            raise ValueError(
+                f"{wav_path}: sample width must be {SAMPLE_WIDTH_BYTES} bytes (int16), got {wf.getsampwidth()}"
+            )
+        n_frames = wf.getnframes()
+        raw_pcm = wf.readframes(n_frames)
+
+    duration_ms = int(round(n_frames * 1000.0 / SAMPLE_RATE_HZ))
+    samples_per_chunk = round(SAMPLE_RATE_HZ * frame_ms / 1000.0)
+    bytes_per_chunk = samples_per_chunk * CHANNELS * SAMPLE_WIDTH_BYTES
+
+    frames: list[AudioFrame] = []
+    offset = 0
+    idx = 0
+    while offset < len(raw_pcm):
+        chunk = raw_pcm[offset : offset + bytes_per_chunk]
+        if len(chunk) < bytes_per_chunk:
+            chunk = chunk + b"\x00" * (bytes_per_chunk - len(chunk))
+        frames.append(
+            AudioFrame(
+                frame_index=idx,
+                t_ms=idx * frame_ms,
+                duration_ms=frame_ms,
+                sample_rate_hz=SAMPLE_RATE_HZ,
+                channels=CHANNELS,
+                pcm_s16le=chunk,
+                is_gated_tts=False,
+            )
+        )
+        idx += 1
+        offset += bytes_per_chunk
+
+    return frames, duration_ms
+
+
+def _match_fillers(
+    detected_hits: tuple[DisfluencyHit, ...],
+    expected_fillers: list[dict[str, Any]],
+    control_non_fillers: list[dict[str, Any]],
+    tolerance_ms: int = 600,
+) -> tuple[float | None, float | None, int]:
+    filler_hits = [h for h in detected_hits if h.kind in ("filler", "contextual_so")]
+
+    # Count grammatical 'so' false positives against control phrases.
+    grammatical_so_fp = 0
+    for ctrl in control_non_fillers:
+        ctrl_tok = normalize_token(str(ctrl.get("text", "")).split()[0])
+        ctrl_t = int(ctrl.get("t_ms", 0))
+        if ctrl_tok != "so":
+            continue
+        for hit in filler_hits:
+            if hit.text == "so" and abs(hit.t_ms - ctrl_t) <= tolerance_ms:
+                grammatical_so_fp += 1
+                break
+
+    if not expected_fillers:
+        return None, None, grammatical_so_fp
+
+    matched_detected: set[int] = set()
+    tp = 0
+    for exp in expected_fillers:
+        exp_text = normalize_token(str(exp.get("text", "")))
+        exp_t = int(exp.get("t_ms", 0))
+        best_idx: int | None = None
+        best_dist = tolerance_ms + 1
+        for i, hit in enumerate(filler_hits):
+            if i in matched_detected:
+                continue
+            if normalize_token(hit.text) == exp_text:
+                dist = abs(hit.t_ms - exp_t)
+                if dist <= tolerance_ms and dist < best_dist:
+                    best_dist = dist
+                    best_idx = i
+        if best_idx is not None:
+            matched_detected.add(best_idx)
+            tp += 1
+
+    precision = float(tp / len(filler_hits)) if filler_hits else (1.0 if not expected_fillers else 0.0)
+    recall = float(tp / len(expected_fillers))
+    return precision, recall, grammatical_so_fp
+
+
+def _match_pauses(
+    detected_pauses: list[dict[str, int]],
+    expected_pauses: list[dict[str, Any]],
+    start_tol_ms: int,
+    dur_tol_ms: int,
+) -> tuple[float | None, int, int]:
+    if not expected_pauses:
+        return None, 0, 0
+
+    matched: set[int] = set()
+    hits = 0
+    max_start_err = 0
+    max_dur_err = 0
+
+    for exp in expected_pauses:
+        exp_start = int(exp["start_ms"])
+        exp_dur = int(exp["duration_ms"])
+        best_idx: int | None = None
+        best_err = 10**9
+        for i, det in enumerate(detected_pauses):
+            if i in matched:
+                continue
+            start_err = abs(det["start_ms"] - exp_start)
+            dur_err = abs(det["duration_ms"] - exp_dur)
+            if start_err + dur_err < best_err:
+                best_err = start_err + dur_err
+                best_idx = i
+        if best_idx is not None:
+            matched.add(best_idx)
+            det = detected_pauses[best_idx]
+            s_err = abs(det["start_ms"] - exp_start)
+            d_err = abs(det["duration_ms"] - exp_dur)
+            max_start_err = max(max_start_err, s_err)
+            max_dur_err = max(max_dur_err, d_err)
+            if s_err <= start_tol_ms and d_err <= dur_tol_ms:
+                hits += 1
+
+    return float(hits / len(expected_pauses)), max_start_err, max_dur_err
+
+
+def evaluate_fixture(
+    fixture: dict[str, Any],
+    wav_path: Path,
+    gates: dict[str, Any],
+    whisper_model: str = DEFAULT_WHISPER_MODEL,
+    vad_backend: VadBackendName = "auto",
+    max_rtf: float = 0.50,
+    stt_instance: ChunkedEnglishSTT | None = None,
+) -> dict[str, Any]:
+    """Stream one .wav fixture through Stage 1 features and evaluate acceptance gates."""
+    frames, duration_ms = load_wav_frames(wav_path, frame_ms=DEFAULT_FRAME_MS)
+    vad = VoiceActivityDetector(backend=vad_backend)
+    extractor = AcousticFeatureExtractor(vad=vad)
+    stt = stt_instance if stt_instance is not None else ChunkedEnglishSTT(model_size=whisper_model)
+
+    acoustic_history: list[AcousticFeatures] = []
+    first_speech_ms: int | None = None
+
+    t_wall_start = time.perf_counter()
+    for frame in frames:
+        feats = extractor.process_frame(frame)
+        acoustic_history.append(feats)
+        if feats.is_speech and first_speech_ms is None:
+            first_speech_ms = frame.t_ms
+        stt.push_frame(frame, is_speech=feats.is_speech)
+
+    end_t_ms = frames[-1].t_ms + frames[-1].duration_ms if frames else 0
+    stt.flush(end_t_ms)
+    wall_s = time.perf_counter() - t_wall_start
+
+    audio_s = max(duration_ms / 1000.0, 1e-6)
+    rtf = wall_s / audio_s
+    dsp_times = extractor.compute_times_ms
+    mean_dsp_ms = float(sum(dsp_times) / len(dsp_times)) if dsp_times else 0.0
+    max_dsp_ms = float(max(dsp_times)) if dsp_times else 0.0
+
+    all_words = stt.all_words
+    word_count = len(all_words)
+    speech_origin_ms = first_speech_ms if first_speech_ms is not None else (all_words[0].start_ms if all_words else 0)
+    active_span_s = max((duration_ms - speech_origin_ms) / 1000.0, 1.0)
+    measured_wpm = (word_count / active_span_s) * 60.0 if word_count > 0 else 0.0
+
+    ref_wpm = float(fixture.get("reference_wpm", 0.0) or 0.0)
+    wpm_abs_error = abs(measured_wpm - ref_wpm) if ref_wpm > 0.0 else None
+
+    detected_pauses = [
+        {"start_ms": p.start_ms, "end_ms": p.end_ms, "duration_ms": p.duration_ms}
+        for p in extractor.pauses
+    ]
+    expected_pauses = fixture.get("expected_pauses", [])
+    pause_recall, max_pause_start_err, max_pause_dur_err = _match_pauses(
+        detected_pauses=detected_pauses,
+        expected_pauses=expected_pauses,
+        start_tol_ms=int(gates.get("pause_timestamp_tolerance_ms", 250)),
+        dur_tol_ms=int(gates.get("pause_duration_tolerance_ms", 250)),
+    )
+
+    disfluencies = detect_disfluencies(all_words, utterance_start_ms=speech_origin_ms)
+    filler_precision, filler_recall, grammatical_so_fp = _match_fillers(
+        detected_hits=disfluencies,
+        expected_fillers=fixture.get("expected_fillers", []),
+        control_non_fillers=fixture.get("control_non_fillers", []),
+    )
+
+    max_pitch_std = max((f.pitch_std_semitones for f in acoustic_history), default=0.0)
+    max_rms_drop = max((f.rms_drop_db for f in acoustic_history), default=0.0)
+
+    failures: list[str] = []
+    if rtf > max_rtf:
+        failures.append(f"rtf={rtf:.3f} > {max_rtf:.2f}")
+    max_dsp_gate = float(gates.get("max_dsp_telemetry_latency_ms", 500))
+    if max_dsp_ms > max_dsp_gate:
+        failures.append(f"max_dsp_ms={max_dsp_ms:.1f} > {max_dsp_gate}")
+
+    if wpm_abs_error is not None:
+        wpm_tol = float(gates.get("wpm_abs_error_max", 12.0))
+        if wpm_abs_error > wpm_tol:
+            failures.append(f"wpm_abs_error={wpm_abs_error:.1f} > {wpm_tol}")
+
+    if filler_precision is not None:
+        p_min = float(gates.get("filler_precision_min", 0.85))
+        r_min = float(gates.get("filler_recall_min", 0.80))
+        if filler_precision < p_min:
+            failures.append(f"filler_precision={filler_precision:.2f} < {p_min}")
+        if filler_recall is not None and filler_recall < r_min:
+            failures.append(f"filler_recall={filler_recall:.2f} < {r_min}")
+
+    so_fp_max = int(gates.get("grammatical_so_false_positive_max", 0))
+    if grammatical_so_fp > so_fp_max:
+        failures.append(f"grammatical_so_fp={grammatical_so_fp} > {so_fp_max}")
+
+    if expected_pauses:
+        if pause_recall is not None and pause_recall < 1.0:
+            failures.append(f"pause_recall={pause_recall:.2f} < 1.0")
+        p_tol = int(gates.get("pause_timestamp_tolerance_ms", 250))
+        d_tol = int(gates.get("pause_duration_tolerance_ms", 250))
+        if max_pause_start_err > p_tol:
+            failures.append(f"pause_start_err={max_pause_start_err}ms > {p_tol}ms")
+        if max_pause_dur_err > d_tol:
+            failures.append(f"pause_dur_err={max_pause_dur_err}ms > {d_tol}ms")
+
+    max_halluc = fixture.get("max_whisper_hallucinations")
+    if max_halluc is not None and word_count > int(max_halluc):
+        failures.append(f"word_count={word_count} > {max_halluc}")
+
+    return {
+        "id": fixture["id"],
+        "filename": fixture["filename"],
+        "duration_ms": duration_ms,
+        "vad_backend": vad.backend_name,
+        "whisper_model": stt.model_size,
+        "whisper_decode_calls": stt.decode_calls,
+        "word_count": word_count,
+        "measured_wpm": round(measured_wpm, 2),
+        "reference_wpm": ref_wpm,
+        "wpm_abs_error": round(wpm_abs_error, 2) if wpm_abs_error is not None else None,
+        "filler_precision": round(filler_precision, 3) if filler_precision is not None else None,
+        "filler_recall": round(filler_recall, 3) if filler_recall is not None else None,
+        "grammatical_so_fp": grammatical_so_fp,
+        "detected_pauses": detected_pauses,
+        "pause_recall": pause_recall,
+        "max_pause_start_error_ms": max_pause_start_err,
+        "max_pause_duration_error_ms": max_pause_dur_err,
+        "max_pitch_std_semitones": round(max_pitch_std, 3),
+        "max_rms_drop_db": round(max_rms_drop, 3),
+        "mean_dsp_ms": round(mean_dsp_ms, 3),
+        "max_dsp_ms": round(max_dsp_ms, 3),
+        "rtf": round(rtf, 4),
+        "stage2_3_alert_gates": "pending_stage_2_3",
+        "passed": len(failures) == 0,
+        "failures": failures,
+    }
+
+
+def _format_table(results: list[dict[str, Any]]) -> str:
+    header = (
+        f"{'Fixture':<16} | {'Dur(s)':>6} | {'WPM':>6} | {'Fill P/R':>9} | "
+        f"{'SoFP':>4} | {'PauseErr':>8} | {'DSP(ms)':>8} | {'RTF':>6} | {'Status'}"
+    )
+    sep = "-" * len(header)
+    lines = [header, sep]
+    for r in results:
+        dur_s = f"{r['duration_ms'] / 1000.0:.1f}"
+        wpm = f"{r['measured_wpm']:.1f}"
+        if r["filler_precision"] is not None and r["filler_recall"] is not None:
+            fill_pr = f"{r['filler_precision']:.2f}/{r['filler_recall']:.2f}"
+        else:
+            fill_pr = "n/a"
+        pause_err = (
+            f"{max(r['max_pause_start_error_ms'], r['max_pause_duration_error_ms'])}ms"
+            if r["pause_recall"] is not None
+            else "n/a"
+        )
+        dsp_str = f"{r['mean_dsp_ms']:.2f}"
+        rtf_str = f"{r['rtf']:.3f}"
+        status = "PASS" if r["passed"] else f"FAIL ({'; '.join(r['failures'])})"
+        lines.append(
+            f"{r['id']:<16} | {dur_s:>6} | {wpm:>6} | {fill_pr:>9} | "
+            f"{r['grammatical_so_fp']:>4} | {pause_err:>8} | {dsp_str:>8} | {rtf_str:>6} | {status}"
+        )
+    return "\n".join(lines)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Run Stage 1 offline .wav evaluation against manifest acceptance gates."
+    )
+    parser.add_argument(
+        "--manifest",
+        default="audio/eval/fixtures/manifest.template.json",
+        help="Path to fixture manifest JSON.",
+    )
+    parser.add_argument(
+        "--fixtures-dir",
+        default="audio/eval/fixtures",
+        help="Directory containing 16 kHz mono PCM .wav fixtures.",
+    )
+    parser.add_argument(
+        "--output",
+        default="outputs/audio_eval_report.json",
+        help="Destination JSON report path.",
+    )
+    parser.add_argument(
+        "--whisper-model",
+        default=DEFAULT_WHISPER_MODEL,
+        help="faster-whisper English model size (e.g. tiny.en, base.en).",
+    )
+    parser.add_argument(
+        "--vad-backend",
+        choices=["auto", "silero", "energy"],
+        default="auto",
+        help="VAD backend to evaluate (default: auto).",
+    )
+    parser.add_argument(
+        "--max-rtf",
+        type=float,
+        default=0.50,
+        help="Hard CPU Real-Time Factor ceiling (default: 0.50).",
+    )
+    parser.add_argument(
+        "--fail-fast",
+        action="store_true",
+        help="Abort on first fixture gate failure.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    manifest_path = Path(args.manifest)
+    if not manifest_path.exists():
+        print(f"ERROR: Manifest not found: {manifest_path}", file=sys.stderr)
+        return 2
+
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        print(f"ERROR: Failed to parse manifest {manifest_path}: {exc}", file=sys.stderr)
+        return 2
+
+    gates = manifest.get("acceptance_gates", {})
+    fixtures = manifest.get("fixtures", [])
+    fixtures_dir = Path(args.fixtures_dir)
+
+    results: list[dict[str, Any]] = []
+    for fixture in fixtures:
+        wav_path = fixtures_dir / fixture["filename"]
+        try:
+            res = evaluate_fixture(
+                fixture=fixture,
+                wav_path=wav_path,
+                gates=gates,
+                whisper_model=args.whisper_model,
+                vad_backend=args.vad_backend,
+                max_rtf=args.max_rtf,
+            )
+        except (FileNotFoundError, ValueError, wave.Error) as exc:
+            print(f"ERROR: Invalid or missing WAV fixture '{wav_path}': {exc}", file=sys.stderr)
+            return 2
+
+        results.append(res)
+        if args.fail_fast and not res["passed"]:
+            break
+
+    all_passed = all(r["passed"] for r in results)
+    report = {
+        "manifest": str(manifest_path),
+        "whisper_model": args.whisper_model,
+        "vad_backend": args.vad_backend,
+        "max_rtf": args.max_rtf,
+        "all_passed": all_passed,
+        "results": results,
+    }
+
+    out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+    print(_format_table(results))
+    print(f"\nReport written to {out_path} | all_passed={all_passed}")
+    return 0 if all_passed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
