@@ -6,6 +6,7 @@ import json
 import math
 import tempfile
 import threading
+import time
 import unittest
 import wave
 from pathlib import Path
@@ -99,6 +100,94 @@ class _ScheduledTtsReplaySource:
             if not ended and fr.t_ms >= self._tts_end_ms:
                 self._gate.on_tts_end(self._tts_end_ms)
                 ended = True
+            yield fr
+
+
+def _build_concatenated_wav(src_paths: list[Path], out_path: Path, target_duration_s: float) -> None:
+    """Concatenate 16 kHz mono PCM .wav clips sequentially until reaching target_duration_s."""
+    target_samples = int(round(target_duration_s * SAMPLE_RATE_HZ))
+    clips: list[np.ndarray] = []
+    for p in src_paths:
+        with wave.open(str(p), "rb") as wf:
+            assert wf.getnchannels() == 1 and wf.getframerate() == SAMPLE_RATE_HZ
+            clips.append(np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16))
+    parts: list[np.ndarray] = []
+    collected = 0
+    idx = 0
+    while collected < target_samples:
+        clip = clips[idx % len(clips)]
+        take = min(clip.size, target_samples - collected)
+        parts.append(clip[:take])
+        collected += take
+        idx += 1
+    pcm = np.concatenate(parts)
+    with wave.open(str(out_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(SAMPLE_RATE_HZ)
+        wf.writeframes(pcm.tobytes())
+
+
+class _TimedSpeechWhisperModel:
+    """Fake Whisper model emitting deterministic words tied to slice length plus optional out-of-bounds word."""
+
+    def __init__(self, inject_hallucinated_future: bool = False) -> None:
+        self.inject_hallucinated_future = inject_hallucinated_future
+
+    def transcribe(self, audio_slice: np.ndarray, **kwargs):
+        slice_dur_s = max(0.5, float(audio_slice.size) / float(SAMPLE_RATE_HZ))
+        words = [_FakeWord("hello", max(0.05, slice_dur_s - 0.8), max(0.25, slice_dur_s - 0.55), 0.96)]
+        if self.inject_hallucinated_future:
+            words.append(_FakeWord("clamped", max(0.3, slice_dur_s - 0.4), slice_dur_s + 2.5, 0.92))
+            words.append(_FakeWord("hallucinated", slice_dur_s + 5.0, slice_dur_s + 5.4, 0.92))
+        return [_FakeSegment(words)], None
+
+
+class _FailOnceSTT(_RecordingSTT):
+    def __init__(self, fail_at_call: int = 40, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._fail_at_call = fail_at_call
+        self._calls = 0
+
+    def push_frame(self, frame: AudioFrame, is_speech: bool) -> TranscriptWindow | None:
+        self._calls += 1
+        if self._calls == self._fail_at_call:
+            raise RuntimeError("injected transient STT failure")
+        return super().push_frame(frame, is_speech)
+
+
+class _EnduranceScheduledSource:
+    """Replays a long .wav while injecting normal TTS mutes and one hung TTS start."""
+
+    def __init__(self, wav_path: Path, echo_gate: HalfDuplexEchoGate) -> None:
+        self._inner = WavReplaySource(wav_path, frame_ms=32, realtime=False)
+        self._gate = echo_gate
+        self._normal_windows = [(25000, 27200), (55000, 57200), (82000, 84200)]
+        self._hung_start_ms = 98000
+
+    @property
+    def dropped_frames(self) -> int:
+        return self._inner.dropped_frames
+
+    def stop(self) -> None:
+        self._inner.stop()
+
+    def frames(self) -> Iterator[AudioFrame]:
+        started = [False] * len(self._normal_windows)
+        ended = [False] * len(self._normal_windows)
+        hung_started = False
+        for fr in self._inner.frames():
+            for i, (s_ms, e_ms) in enumerate(self._normal_windows):
+                if not started[i] and fr.t_ms >= s_ms:
+                    self._gate.on_tts_start(s_ms)
+                    started[i] = True
+                if not ended[i] and fr.t_ms >= e_ms:
+                    self._gate.on_tts_end(e_ms)
+                    ended[i] = True
+            if not hung_started and fr.t_ms >= self._hung_start_ms:
+                # Deliberately omit on_tts_end so HalfDuplexEchoGate watchdog must recover.
+                self._gate.on_tts_start(self._hung_start_ms)
+                hung_started = True
             yield fr
 
 
@@ -217,6 +306,121 @@ class TestAudioPipelineIntegration(unittest.TestCase):
             summary = pipeline.run(source=source, output_path=None)
 
             self.assertGreater(summary["total_frames"], 0)
+            self.assertFalse(pipeline.is_worker_alive)
+            leaked_threads = [
+                t.name for t in threading.enumerate() if t.name.startswith("unpause-") and t.is_alive()
+            ]
+            self.assertEqual(leaked_threads, [])
+
+    def test_stt_buffer_drift_across_tts_mutes_and_timestamp_clamping(self) -> None:
+        stt = ChunkedEnglishSTT(model=_TimedSpeechWhisperModel(inject_hallucinated_future=True))
+        pcm = (np.ones(512, dtype=np.int16) * 2000).tobytes()
+        mute_windows = [(10000, 12400), (25000, 27400), (40000, 42400)]  # 7.2s total skipped > 5.5s buffer
+
+        for t_ms in range(0, 100000, 32):
+            if any(s <= t_ms < e for s, e in mute_windows):
+                continue
+            frame = AudioFrame(
+                frame_index=t_ms // 32,
+                t_ms=t_ms,
+                duration_ms=32,
+                sample_rate_hz=SAMPLE_RATE_HZ,
+                channels=1,
+                pcm_s16le=pcm,
+            )
+            stt.push_frame(frame, is_speech=True)
+        stt.flush(100032)
+
+        self.assertEqual(stt.buffer_resets, 3)
+        self.assertGreater(stt.clamped_word_timestamps, 0)
+        self.assertTrue(all(w.word != "hallucinated" for w in stt.all_words))
+        self.assertTrue(all(w.end_ms <= 100032 for w in stt.all_words))
+        words_after_third_mute = [w for w in stt.all_words if w.start_ms >= 42400]
+        self.assertGreater(len(words_after_third_mute), 10)
+        self.assertGreater(stt.all_words[-1].start_ms, 90000)
+
+    def test_echo_gate_watchdog_auto_recovery(self) -> None:
+        gate = HalfDuplexEchoGate(tail_guard_ms=400, max_mute_ms=12000)
+        gate.on_tts_start(10000)
+        self.assertTrue(gate.is_mic_muted(15000))
+        self.assertEqual(gate.watchdog_recoveries, 0)
+        self.assertFalse(gate.is_mic_muted(22000))
+        self.assertEqual(gate.watchdog_recoveries, 1)
+
+        wall_gate = HalfDuplexEchoGate(tail_guard_ms=400, max_mute_ms=50)
+        wall_gate.on_tts_start(10000)
+        time.sleep(0.08)
+        self.assertFalse(wall_gate.is_mic_muted(10000))
+        self.assertEqual(wall_gate.watchdog_recoveries, 1)
+
+    def test_stt_worker_survives_exception(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wav_path = Path(tmp) / "worker_resilience.wav"
+            _write_tone_wav(wav_path, duration_s=6.0)
+
+            gate = HalfDuplexEchoGate(tail_guard_ms=400)
+            tts = MockTTSBackend(echo_gate=gate)
+            stt = _FailOnceSTT(fail_at_call=40, model=_FakeFastWhisperModel())
+            pipeline = AudioCoachPipeline(
+                vad_backend="energy",
+                tts_backend=tts,
+                echo_gate=gate,
+                stt=stt,
+                async_stt=True,
+                quiet=True,
+            )
+            source = WavReplaySource(wav_path, realtime=False)
+            summary = pipeline.run(source=source, output_path=None)
+
+            self.assertEqual(summary["stt_worker_errors"], 1)
+            self.assertGreater(summary["word_count"], 0)
+            self.assertFalse(pipeline.is_worker_alive)
+
+    def test_150s_endurance_looped_real_speech_with_tts_and_hung_watchdog(self) -> None:
+        filler_wav = FIXTURES_DIR / "filler_heavy.wav"
+        steady_wav = FIXTURES_DIR / "baseline_steady.wav"
+        self.assertTrue(filler_wav.exists(), f"Missing fixture: {filler_wav}")
+        self.assertTrue(steady_wav.exists(), f"Missing fixture: {steady_wav}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wav_150s = Path(tmp) / "endurance_150s.wav"
+            _build_concatenated_wav([filler_wav, steady_wav], wav_150s, target_duration_s=150.0)
+
+            gate = HalfDuplexEchoGate(tail_guard_ms=400, max_mute_ms=12000)
+            tts = MockTTSBackend(echo_gate=gate)
+            pipeline = AudioCoachPipeline(
+                vad_backend="auto",
+                whisper_model="tiny.en",
+                tts_backend=tts,
+                echo_gate=gate,
+                async_stt=True,
+                # Non-realtime replay feeds 150s (~4,688 frames) in ~1s; buffer all frames cleanly.
+                stt_queue_maxsize=8192,
+                quiet=True,
+            )
+            source = _EnduranceScheduledSource(wav_path=wav_150s, echo_gate=gate)
+            summary = pipeline.run(source=source, output_path=None)
+
+            diag = summary["diagnostics"]
+            self.assertGreaterEqual(summary["duration_ms"], 149000)
+            self.assertGreaterEqual(diag["watchdog_recoveries"], 1)
+            self.assertGreaterEqual(diag["stt_buffer_resets"], 3)
+            self.assertEqual(diag["stt_worker_errors"], 0)
+            self.assertEqual(summary["dropped_frames"], 0)
+
+            # Between 110 s and 150 s (post-watchdog recovery), VAD & STT must still work cleanly.
+            self.assertFalse(gate.is_mic_muted(summary["duration_ms"] + 5000))
+            late_metrics = [m for m in pipeline.metrics_history if 110000 <= m.t_ms <= 150000]
+            self.assertGreater(len(late_metrics), 5)
+            self.assertTrue(any(m.has_sufficient_speech for m in late_metrics))
+
+            after_120s_metrics = [m for m in pipeline.metrics_history if m.t_ms >= 120000]
+            self.assertGreater(len(after_120s_metrics), 5)
+            self.assertTrue(any(m.wpm > 40.0 for m in after_120s_metrics))
+
+            words_after_120s = [w for w in pipeline.stt.all_words if w.start_ms >= 120000]
+            self.assertGreater(len(words_after_120s), 0)
+
             self.assertFalse(pipeline.is_worker_alive)
             leaked_threads = [
                 t.name for t in threading.enumerate() if t.name.startswith("unpause-") and t.is_alive()

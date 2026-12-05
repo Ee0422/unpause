@@ -7,6 +7,7 @@ Stage 3 (`feedback/policy + echo_gate + tts`) and exports `outputs/audio_feature
 from __future__ import annotations
 
 import argparse
+import logging
 import queue
 import signal
 import sys
@@ -27,6 +28,8 @@ from audio.feedback.echo_gate import HalfDuplexEchoGate
 from audio.feedback.policy import CoachingPolicy
 from audio.feedback.tts import MockTTSBackend, PiperTTSBackend, TTSBackend, WindowsSapiTTSBackend
 from audio.schemas import AcousticFeatures, AudioFrame, DimensionMetrics, FeedbackEvent, SessionScore
+
+logger = logging.getLogger(__name__)
 
 
 def _fmt_ts(ms: int) -> str:
@@ -80,6 +83,8 @@ class AudioCoachPipeline:
         self._total_frames = 0
         self._gated_frames = 0
         self._stt_dropped_frames = 0
+        self._stt_worker_errors = 0
+        self._last_diag_alert_tuple = (0, 0, 0, 0, 0, 0, 0, 0, 0)
         self._metrics_history: list[DimensionMetrics] = []
 
     @property
@@ -95,6 +100,10 @@ class AudioCoachPipeline:
         return self._stt_dropped_frames
 
     @property
+    def stt_worker_errors(self) -> int:
+        return self._stt_worker_errors
+
+    @property
     def metrics_history(self) -> tuple[DimensionMetrics, ...]:
         with self._lock:
             return tuple(self._metrics_history)
@@ -106,6 +115,49 @@ class AudioCoachPipeline:
         self._stop_event.set()
         if self._active_source is not None:
             self._active_source.stop()
+
+    def _collect_diagnostics(self, source: AudioSource | None = None) -> dict[str, int]:
+        src = source if source is not None else self._active_source
+        return {
+            "watchdog_recoveries": int(getattr(self.echo_gate, "watchdog_recoveries", 0)),
+            "stt_buffer_resets": int(getattr(self.stt, "buffer_resets", 0)),
+            "stt_clamped_word_timestamps": int(getattr(self.stt, "clamped_word_timestamps", 0)),
+            "stt_skipped_silent_hops": int(getattr(self.stt, "skipped_silent_hops", 0)),
+            "stt_skipped_short_slices": int(getattr(self.stt, "skipped_short_slices", 0)),
+            "stt_decode_errors": int(getattr(self.stt, "decode_errors", 0)),
+            "stt_dropped_frames": int(self._stt_dropped_frames),
+            "stt_worker_errors": int(self._stt_worker_errors),
+            "vad_state_resets": int(getattr(self.vad, "state_resets", 0)),
+            "tts_errors": int(getattr(self.tts, "tts_errors", 0)),
+            "tts_timeouts": int(getattr(self.tts, "tts_timeouts", 0)),
+            "mic_dropped_frames": int(src.dropped_frames) if src is not None else 0,
+            "mic_status_warnings": int(getattr(src, "status_warnings", 0)) if src is not None else 0,
+            "mic_starvation_events": int(getattr(src, "starvation_events", 0)) if src is not None else 0,
+        }
+
+    def _maybe_log_diagnostics(self, source: AudioSource | None = None) -> None:
+        diag = self._collect_diagnostics(source=source)
+        cur = (
+            diag["watchdog_recoveries"],
+            diag["stt_buffer_resets"],
+            diag["stt_dropped_frames"],
+            diag["stt_worker_errors"],
+            diag["vad_state_resets"],
+            diag["stt_decode_errors"],
+            diag["tts_errors"],
+            diag["mic_status_warnings"],
+            diag["mic_starvation_events"],
+        )
+        if cur != self._last_diag_alert_tuple:
+            self._last_diag_alert_tuple = cur
+            self._log(
+                f"[DIAG] watchdog={diag['watchdog_recoveries']} "
+                f"buf_resets={diag['stt_buffer_resets']} "
+                f"dropped_stt={diag['stt_dropped_frames']} "
+                f"stt_err={diag['stt_worker_errors']} "
+                f"silent_hops={diag['stt_skipped_silent_hops']} "
+                f"vad_resets={diag['vad_state_resets']}"
+            )
 
     def _log(self, msg: str) -> None:
         if not self.quiet:
@@ -147,6 +199,7 @@ class AudioCoachPipeline:
             f"PitchStd={dm.pitch_std_semitones:4.2f}st | RmsDrop={dm.rms_drop_db:4.1f}dB | "
             f"Score={score.overall_score_0_100:5.1f}"
         )
+        self._maybe_log_diagnostics()
 
     def _process_stt_item(self, frame: AudioFrame, feats: AcousticFeatures, mean_rms: float) -> None:
         tw = self.stt.push_frame(frame, is_speech=feats.is_speech)
@@ -160,7 +213,17 @@ class AudioCoachPipeline:
                 if item is None:
                     break
                 frame, feats, mean_rms = item
-                self._process_stt_item(frame, feats, mean_rms)
+                try:
+                    self._process_stt_item(frame, feats, mean_rms)
+                except Exception as exc:
+                    self._stt_worker_errors += 1
+                    logger.warning(
+                        "AudioCoachPipeline STT worker recovered from error #%d at %d ms: %s",
+                        self._stt_worker_errors,
+                        frame.t_ms,
+                        exc,
+                        exc_info=True,
+                    )
             finally:
                 self._stt_queue.task_done()
 
@@ -186,6 +249,8 @@ class AudioCoachPipeline:
         self._total_frames = 0
         self._gated_frames = 0
         self._stt_dropped_frames = 0
+        self._stt_worker_errors = 0
+        self._last_diag_alert_tuple = (0, 0, 0, 0, 0, 0, 0, 0, 0)
         with self._lock:
             self._metrics_history.clear()
 
@@ -276,12 +341,13 @@ class AudioCoachPipeline:
                             self._stt_dropped_frames += 1
                         except queue.Empty:
                             break
-                self._stt_thread.join(timeout=5.0)
+                join_timeout_s = 10.0 if self._stop_event.is_set() else 60.0
+                self._stt_thread.join(timeout=join_timeout_s)
                 if not self._stt_thread.is_alive():
                     self._stt_thread = None
 
             # Flush trailing STT words & any pending end-of-utterance cue.
-            if self._end_t_ms > 0 and self._last_feats is not None:
+            if self._end_t_ms > 0 and self._last_feats is not None and self._stt_thread is None:
                 final_tw = self.stt.flush(self._end_t_ms)
                 mean_rms = (
                     sum(v for _, v in self._voiced_rms_win) / len(self._voiced_rms_win)
@@ -331,6 +397,8 @@ class AudioCoachPipeline:
             dest = write_audio_features_json(output_path, exports)
             written_path = str(dest)
 
+        self._maybe_log_diagnostics(source=source)
+        diagnostics = self._collect_diagnostics(source=source)
         dropped_total = source.dropped_frames + self._stt_dropped_frames
         return {
             "duration_ms": self._end_t_ms,
@@ -339,6 +407,7 @@ class AudioCoachPipeline:
             "dropped_frames": dropped_total,
             "mic_dropped_frames": source.dropped_frames,
             "stt_dropped_frames": self._stt_dropped_frames,
+            "stt_worker_errors": self._stt_worker_errors,
             "avg_rtf": round(avg_rtf, 4),
             "session_score": score.to_dict(),
             "alerts": [a.to_dict() for a in alerts],
@@ -346,6 +415,7 @@ class AudioCoachPipeline:
             "output_path": written_path,
             "word_count": len(self.stt.all_words),
             "pauses_count": len(self.extractor.pauses),
+            "diagnostics": diagnostics,
         }
 
 

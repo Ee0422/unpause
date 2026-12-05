@@ -7,6 +7,8 @@ so pure silence never invokes Whisper decoding.
 
 from __future__ import annotations
 
+import logging
+import math
 import time
 from typing import Any
 
@@ -14,6 +16,8 @@ import numpy as np
 
 from audio.features.disfluency import CORE_FILLERS, count_hedges, detect_disfluencies, normalize_token
 from audio.schemas import AudioFrame, TranscriptWindow, WordToken
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_WHISPER_MODEL = "tiny.en"
 VERBATIM_INITIAL_PROMPT = "Um, uh, er, ah, hmm."
@@ -156,6 +160,7 @@ class ChunkedEnglishSTT:
         self._audio_chunks: list[np.ndarray] = []
         self._buffered_samples = 0
         self._buffer_start_ms = 0
+        self._buffer_end_ms: int | None = None
         self._last_hop_ms = 0
         self._last_commit_ms = 0
         self._first_speech_ms: int | None = None
@@ -165,6 +170,11 @@ class ChunkedEnglishSTT:
         self._rolling_words: list[WordToken] = []
         self._decode_calls = 0
         self._total_stt_compute_s = 0.0
+        self._buffer_resets = 0
+        self._clamped_word_timestamps = 0
+        self._skipped_silent_hops = 0
+        self._skipped_short_slices = 0
+        self._decode_errors = 0
 
     @property
     def all_words(self) -> tuple[WordToken, ...]:
@@ -177,6 +187,26 @@ class ChunkedEnglishSTT:
     @property
     def total_stt_compute_s(self) -> float:
         return self._total_stt_compute_s
+
+    @property
+    def buffer_resets(self) -> int:
+        return self._buffer_resets
+
+    @property
+    def clamped_word_timestamps(self) -> int:
+        return self._clamped_word_timestamps
+
+    @property
+    def skipped_silent_hops(self) -> int:
+        return self._skipped_silent_hops
+
+    @property
+    def skipped_short_slices(self) -> int:
+        return self._skipped_short_slices
+
+    @property
+    def decode_errors(self) -> int:
+        return self._decode_errors
 
     def _ensure_model(self) -> Any:
         if self._model is None:
@@ -197,9 +227,13 @@ class ChunkedEnglishSTT:
         if joined.size > self._max_slice_samples:
             trim = joined.size - self._max_slice_samples
             joined = joined[trim:]
-            self._buffer_start_ms += int(round(trim * 1000.0 / self.SAMPLE_RATE_HZ))
             self._audio_chunks = [joined]
             self._buffered_samples = int(joined.size)
+        if self._buffer_end_ms is not None:
+            self._buffer_start_ms = max(
+                0,
+                self._buffer_end_ms - int(round(joined.size * 1000.0 / self.SAMPLE_RATE_HZ)),
+            )
         return joined, self._buffer_start_ms
 
     def _decode_and_stitch(self, t_now_ms: int, final: bool = False) -> None:
@@ -212,25 +246,34 @@ class ChunkedEnglishSTT:
                 audio_slice = audio_slice[:keep_samples]
 
         if audio_slice.size < int(0.4 * self.SAMPLE_RATE_HZ):
+            self._skipped_short_slices += 1
             return
+
+        slice_dur_s = audio_slice.size / float(self.SAMPLE_RATE_HZ)
+        slice_end_ms = slice_start_ms + int(round(slice_dur_s * 1000.0))
 
         audio_for_whisper = normalize_stt_gain(audio_slice)
         model = self._ensure_model()
         t0 = time.perf_counter()
-        raw_segments, _ = model.transcribe(
-            audio_for_whisper,
-            language="en",
-            beam_size=1,
-            word_timestamps=True,
-            initial_prompt=self.initial_prompt,
-            condition_on_previous_text=False,
-            vad_filter=False,
-            temperature=0.0,
-            repetition_penalty=1.02,
-            no_speech_threshold=0.75,
-            log_prob_threshold=-1.5,
-            compression_ratio_threshold=2.4,
-        )
+        try:
+            raw_segments, _ = model.transcribe(
+                audio_for_whisper,
+                language="en",
+                beam_size=1,
+                word_timestamps=True,
+                initial_prompt=self.initial_prompt,
+                condition_on_previous_text=False,
+                vad_filter=False,
+                temperature=0.0,
+                repetition_penalty=1.02,
+                no_speech_threshold=0.75,
+                log_prob_threshold=-1.5,
+                compression_ratio_threshold=2.4,
+            )
+        except Exception as exc:
+            self._decode_errors += 1
+            logger.warning("ChunkedEnglishSTT decode failed at %d ms: %s", t_now_ms, exc)
+            return
 
         safe_end_ms = t_now_ms if final else max(slice_start_ms, t_now_ms - self.right_lookahead_ms)
         decoded_words: list[WordToken] = []
@@ -247,10 +290,18 @@ class ChunkedEnglishSTT:
                 prob = float(max(0.0, min(1.0, float(getattr(w, "probability", 1.0)))))
                 if prob < 0.15 and norm not in CORE_FILLERS:
                     continue
-                start_ms = slice_start_ms + max(0, int(round(float(w.start) * 1000.0)))
-                end_ms = slice_start_ms + max(0, int(round(float(w.end) * 1000.0)))
-                if end_ms < start_ms:
-                    end_ms = start_ms
+                raw_start = float(getattr(w, "start", 0.0))
+                raw_end = float(getattr(w, "end", raw_start))
+                if not (math.isfinite(raw_start) and math.isfinite(raw_end)):
+                    continue
+                if raw_start > slice_dur_s + 0.5:
+                    continue
+                unclamped_start_ms = slice_start_ms + max(0, int(round(raw_start * 1000.0)))
+                unclamped_end_ms = slice_start_ms + max(0, int(round(raw_end * 1000.0)))
+                start_ms = min(max(unclamped_start_ms, slice_start_ms), slice_end_ms)
+                end_ms = min(max(unclamped_end_ms, start_ms), slice_end_ms)
+                if start_ms != unclamped_start_ms or end_ms != unclamped_end_ms:
+                    self._clamped_word_timestamps += 1
                 if not final and ((start_ms + end_ms) / 2.0) > safe_end_ms:
                     continue
                 decoded_words.append(
@@ -317,6 +368,22 @@ class ChunkedEnglishSTT:
     def push_frame(self, frame: AudioFrame, is_speech: bool) -> TranscriptWindow | None:
         """Buffer one 32 ms frame and emit a `TranscriptWindow` on every `hop_ms`."""
         t_now_ms = frame.t_ms + frame.duration_ms
+        if self._buffer_end_ms is not None and frame.t_ms > self._buffer_end_ms:
+            gap_ms = frame.t_ms - self._buffer_end_ms
+            if gap_ms >= 500:
+                self._audio_chunks.clear()
+                self._buffered_samples = 0
+                self._buffer_start_ms = frame.t_ms
+                self._buffer_resets += 1
+                if gap_ms >= self.hop_ms:
+                    self._last_hop_ms = frame.t_ms
+                    self._voiced_frames_in_hop = 0
+            else:
+                pad_samples = int(round(gap_ms * self.SAMPLE_RATE_HZ / 1000.0))
+                if pad_samples > 0:
+                    self._audio_chunks.append(np.zeros(pad_samples, dtype=np.float32))
+                    self._buffered_samples += pad_samples
+
         if frame.is_gated_tts:
             samples = np.zeros(round(frame.sample_rate_hz * frame.duration_ms / 1000.0), dtype=np.float32)
         else:
@@ -331,12 +398,15 @@ class ChunkedEnglishSTT:
             self._buffer_start_ms = frame.t_ms
         self._audio_chunks.append(samples)
         self._buffered_samples += int(samples.size)
+        self._buffer_end_ms = t_now_ms
 
         if t_now_ms - self._last_hop_ms < self.hop_ms:
             return None
 
         if self._voiced_frames_in_hop > 0:
             self._decode_and_stitch(t_now_ms=t_now_ms)
+        else:
+            self._skipped_silent_hops += 1
 
         self._last_hop_ms = t_now_ms
         self._voiced_frames_in_hop = 0

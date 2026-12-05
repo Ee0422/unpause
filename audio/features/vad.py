@@ -113,6 +113,11 @@ class SileroOnnxScorer:
         self._h = np.zeros((1, 1, 128), dtype=np.float32)
         self._c = np.zeros((1, 1, 128), dtype=np.float32)
         self._context = np.zeros((1, self._CONTEXT_SAMPLES), dtype=np.float32)
+        self._state_resets = 0
+
+    @property
+    def state_resets(self) -> int:
+        return self._state_resets
 
     def score(self, samples_f32: np.ndarray) -> float:
         x = samples_f32.astype(np.float32, copy=False).reshape(-1)
@@ -127,8 +132,17 @@ class SileroOnnxScorer:
             None,
             {"input": inp, "h": self._h, "c": self._c},
         )
+        raw_prob = float(np.asarray(out).ravel()[0])
+        if (
+            not math.isfinite(raw_prob)
+            or not np.all(np.isfinite(self._h))
+            or not np.all(np.isfinite(self._c))
+        ):
+            self.reset()
+            self._state_resets += 1
+            return 0.0
         self._context = x_2d[:, -self._CONTEXT_SAMPLES :].copy()
-        return float(np.clip(float(np.asarray(out).ravel()[0]), 0.0, 1.0))
+        return float(np.clip(raw_prob, 0.0, 1.0))
 
     def reset(self) -> None:
         self._h.fill(0.0)
@@ -180,6 +194,10 @@ class VoiceActivityDetector:
     def pauses(self) -> tuple[PauseInterval, ...]:
         return tuple(self._completed_pauses)
 
+    @property
+    def state_resets(self) -> int:
+        return self._periodic_state_resets + int(getattr(self._scorer, "state_resets", 0))
+
     def reset(self) -> None:
         self._scorer.reset()
         self._has_seen_speech = False
@@ -190,6 +208,8 @@ class VoiceActivityDetector:
         self._silence_cand_start_ms: int | None = None
         self._silence_start_ms: int | None = None
         self._completed_pauses: list[PauseInterval] = []
+        self._consecutive_non_speech_frames = 0
+        self._periodic_state_resets = 0
 
     def process_frame(self, frame: AudioFrame) -> VadFrameResult:
         if frame.is_gated_tts:
@@ -200,6 +220,7 @@ class VoiceActivityDetector:
             self._silence_cand_start_ms = None
             self._silence_start_ms = None
             self._in_speech = False
+            self._consecutive_non_speech_frames = 0
             return VadFrameResult(
                 t_ms=frame.t_ms,
                 is_speech=False,
@@ -259,6 +280,16 @@ class VoiceActivityDetector:
             else:
                 self._silence_cand_count = 0
                 self._silence_cand_start_ms = None
+
+        if not self._in_speech:
+            self._consecutive_non_speech_frames += 1
+        else:
+            self._consecutive_non_speech_frames = 0
+
+        if not self._in_speech and self._consecutive_non_speech_frames >= 312:
+            self._scorer.reset()
+            self._consecutive_non_speech_frames = 0
+            self._periodic_state_resets += 1
 
         active_pause_ms = 0
         if self._has_seen_speech and not self._in_speech and self._silence_start_ms is not None:

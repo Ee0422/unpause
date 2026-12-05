@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import logging
 import os
 import queue
 import subprocess
@@ -12,6 +13,8 @@ from pathlib import Path
 from typing import Callable, Protocol
 
 from audio.feedback.echo_gate import HalfDuplexEchoGate
+
+logger = logging.getLogger(__name__)
 
 
 class TTSBackend(Protocol):
@@ -71,18 +74,30 @@ class WindowsSapiTTSBackend:
         rate: int = 1,
         voice: str | None = None,
         clock_ms_fn: Callable[[], int] | None = None,
+        subprocess_timeout_s: float = 10.0,
     ) -> None:
         self.echo_gate = echo_gate
         self.rate = max(-10, min(10, int(rate)))
         self.voice = voice
         self._clock_ms_fn = clock_ms_fn or (lambda: int(time.monotonic() * 1000.0))
+        self.subprocess_timeout_s = max(1.0, float(subprocess_timeout_s))
         self._queue: queue.Queue[str | None] = queue.Queue(maxsize=1)
         self._stop_event = threading.Event()
         self._proc_lock = threading.Lock()
         self._active_proc: subprocess.Popen[str] | None = None
         self._is_speaking = False
+        self._tts_errors = 0
+        self._tts_timeouts = 0
         self._worker = threading.Thread(target=self._run_worker, daemon=True, name="unpause-sapi-tts")
         self._worker.start()
+
+    @property
+    def tts_errors(self) -> int:
+        return self._tts_errors
+
+    @property
+    def tts_timeouts(self) -> int:
+        return self._tts_timeouts
 
     @property
     def is_speaking(self) -> bool:
@@ -105,20 +120,20 @@ class WindowsSapiTTSBackend:
                 break
 
             start_ms = self._clock_ms_fn()
-            self._is_speaking = True
-            if self.echo_gate is not None:
-                self.echo_gate.on_tts_start(start_ms)
-
-            env = dict(os.environ)
-            env["UNPAUSE_TTS_TEXT"] = text
-            env["UNPAUSE_TTS_RATE"] = str(self.rate)
-            if self.voice:
-                env["UNPAUSE_TTS_VOICE"] = self.voice
-            else:
-                env.pop("UNPAUSE_TTS_VOICE", None)
-
             proc: subprocess.Popen[str] | None = None
             try:
+                self._is_speaking = True
+                if self.echo_gate is not None:
+                    self.echo_gate.on_tts_start(start_ms)
+
+                env = dict(os.environ)
+                env["UNPAUSE_TTS_TEXT"] = text
+                env["UNPAUSE_TTS_RATE"] = str(self.rate)
+                if self.voice:
+                    env["UNPAUSE_TTS_VOICE"] = self.voice
+                else:
+                    env.pop("UNPAUSE_TTS_VOICE", None)
+
                 proc = subprocess.Popen(
                     ["powershell", "-NoProfile", "-Command", ps_script],
                     env=env,
@@ -128,14 +143,22 @@ class WindowsSapiTTSBackend:
                 )
                 with self._proc_lock:
                     self._active_proc = proc
-                proc.wait(timeout=15)
-            except Exception:
+                proc.wait(timeout=self.subprocess_timeout_s)
+            except subprocess.TimeoutExpired:
+                self._tts_timeouts += 1
+                self._tts_errors += 1
+                logger.warning("WindowsSapiTTSBackend timed out after %.1fs; killing worker", self.subprocess_timeout_s)
+                if proc is not None and proc.poll() is None:
+                    proc.kill()
+            except Exception as exc:
+                self._tts_errors += 1
+                logger.warning("WindowsSapiTTSBackend error: %s", exc)
                 if proc is not None and proc.poll() is None:
                     proc.kill()
             finally:
                 with self._proc_lock:
                     self._active_proc = None
-                end_ms = self._clock_ms_fn()
+                end_ms = max(start_ms, self._clock_ms_fn())
                 self._is_speaking = False
                 if self.echo_gate is not None:
                     self.echo_gate.on_tts_end(end_ms)

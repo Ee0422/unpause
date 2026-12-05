@@ -73,10 +73,21 @@ class LiveMicSource:
         self._stop_event = threading.Event()
         self._dropped_frames = 0
         self._last_logged_drop = 0
+        self._status_warnings = 0
+        self._last_status_msg: str | None = None
+        self._starvation_events = 0
 
     @property
     def dropped_frames(self) -> int:
         return self._dropped_frames
+
+    @property
+    def status_warnings(self) -> int:
+        return self._status_warnings
+
+    @property
+    def starvation_events(self) -> int:
+        return self._starvation_events
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -89,6 +100,9 @@ class LiveMicSource:
         status: Any,
     ) -> None:
         # Strict real-time callback: copy bytes and enqueue without blocking or DSP.
+        if status:
+            self._status_warnings += 1
+            self._last_status_msg = str(status)
         raw = bytes(indata[:, 0].astype(np.int16, copy=False).tobytes())
         try:
             self._queue.put_nowait(raw)
@@ -101,7 +115,13 @@ class LiveMicSource:
         self._stop_event.clear()
         self._dropped_frames = 0
         self._last_logged_drop = 0
+        self._status_warnings = 0
+        self._last_status_msg = None
+        self._starvation_events = 0
+        logged_status_warnings = 0
         t_start = time.monotonic()
+        last_frame_wall = t_start
+        last_starvation_log_wall = 0.0
         frame_idx = 0
 
         stream = sd.InputStream(
@@ -126,10 +146,30 @@ class LiveMicSource:
                         )
                         self._last_logged_drop = self._dropped_frames
 
+                    if self._status_warnings > logged_status_warnings:
+                        logger.warning(
+                            "LiveMicSource sounddevice stream status warning (#%d): %s",
+                            self._status_warnings,
+                            self._last_status_msg,
+                        )
+                        logged_status_warnings = self._status_warnings
+
                     try:
                         chunk = self._queue.get(timeout=0.1)
                     except queue.Empty:
+                        now_wall = time.monotonic()
+                        silence_wall = now_wall - last_frame_wall
+                        if silence_wall >= 2.0 and (now_wall - last_starvation_log_wall) >= 2.0:
+                            self._starvation_events += 1
+                            last_starvation_log_wall = now_wall
+                            logger.warning(
+                                "LiveMicSource input queue starved for %.1fs (event #%d)",
+                                silence_wall,
+                                self._starvation_events,
+                            )
                         continue
+
+                    last_frame_wall = time.monotonic()
 
                     if len(chunk) < self.expected_bytes:
                         chunk = chunk + b"\x00" * (self.expected_bytes - len(chunk))
