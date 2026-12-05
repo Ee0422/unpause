@@ -58,7 +58,7 @@ dist/
 downloads/
 eggs/
 .eggs/
-/lib/
+# /lib/ (kept tracked for Next.js frontend lib/)
 lib64/
 parts/
 sdist/
@@ -275,6 +275,7 @@ app/out/
 
 # Runtime outputs and private/large files (never commit to public repo)
 outputs/
+video_bridge/.cache/
 private/
 *.pdf
 *.wav
