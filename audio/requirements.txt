@@ -1,0 +1,5 @@
+# Windows CPU-safe Stage 1 audio pipeline dependencies
+numpy>=1.26.0
+faster-whisper>=1.1.0
+onnxruntime>=1.18.0
+sounddevice>=0.4.6

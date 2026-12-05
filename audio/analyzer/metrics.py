@@ -1,0 +1,241 @@
+"""Stage 2 rolling 10 s evaluator across Pace, Fluency, Steadiness, and Clarity."""
+
+from __future__ import annotations
+
+import time
+from typing import Sequence
+
+from audio.features.disfluency import normalize_token
+from audio.features.vad import PauseInterval
+from audio.schemas import AcousticFeatures, DimensionMetrics, TranscriptWindow
+
+
+def _clip(val: float, low: float, high: float) -> float:
+    return float(max(low, min(high, val)))
+
+
+def _compute_fragment_ratio(transcript: TranscriptWindow, gap_ms: int = 800) -> float:
+    """Compute fraction of pause-bounded speech bursts with < 3 non-filler words."""
+    words = transcript.words
+    if not words:
+        return 0.0
+
+    filler_spans = [
+        (d.t_ms, d.end_ms) for d in transcript.disfluencies if d.kind in ("filler", "contextual_so")
+    ]
+
+    def _is_filler_word(idx: int) -> bool:
+        w = words[idx]
+        return any(w.start_ms >= fs and w.end_ms <= fe for fs, fe in filler_spans)
+
+    phrases: list[int] = []
+    cur_content_words = 0
+    for idx, w in enumerate(words):
+        if idx > 0 and (w.start_ms - words[idx - 1].end_ms) >= gap_ms:
+            phrases.append(cur_content_words)
+            cur_content_words = 0
+        if not _is_filler_word(idx) and normalize_token(w.word):
+            cur_content_words += 1
+    phrases.append(cur_content_words)
+
+    if len(phrases) < 2:
+        return 0.0
+    abandoned = sum(1 for cnt in phrases if cnt < 3)
+    return float(abandoned / len(phrases))
+
+
+class RollingAnalyzer:
+    """Deterministic Stage 2 evaluator operating on 10 s rolling windows."""
+
+    def __init__(
+        self,
+        window_ms: int = 10000,
+        clarity_word_conf_fail: float = 0.50,
+        clarity_word_conf_optimal: float = 0.75,
+    ) -> None:
+        self.window_ms = int(window_ms)
+        self.clarity_word_conf_fail = float(clarity_word_conf_fail)
+        self.clarity_word_conf_optimal = float(clarity_word_conf_optimal)
+        self._compute_times_ms: list[float] = []
+        self._last_compute_ms = 0.0
+
+    @property
+    def last_compute_ms(self) -> float:
+        return self._last_compute_ms
+
+    @property
+    def compute_times_ms(self) -> list[float]:
+        return self._compute_times_ms
+
+    def reset(self) -> None:
+        self._compute_times_ms.clear()
+        self._last_compute_ms = 0.0
+
+    def evaluate(
+        self,
+        t_ms: int,
+        acoustic: AcousticFeatures,
+        transcript: TranscriptWindow,
+        recent_pauses: Sequence[PauseInterval] = (),
+        voiced_rms_mean_dbfs: float | None = None,
+    ) -> DimensionMetrics:
+        """Evaluate all 4 objective English dimensions on the current rolling window."""
+        t0 = time.perf_counter()
+
+        has_sufficient_speech = (
+            transcript.effective_window_ms >= 4000
+            and acoustic.voiced_ratio >= 0.30
+            and transcript.word_count >= 5
+            and acoustic.voiced_frame_count >= 40
+        )
+
+        win_start = max(0, t_ms - self.window_ms)
+        win_pauses = [p for p in recent_pauses if p.end_ms >= win_start and p.start_ms <= t_ms]
+        longest_pause_ms = max(
+            [acoustic.active_pause_ms] + [p.duration_ms for p in win_pauses],
+            default=0,
+        )
+        unnatural_pause_count = sum(1 for p in win_pauses if p.duration_ms >= 1200) + (
+            1 if acoustic.active_pause_ms >= 1200 else 0
+        )
+
+        effective_s = max(transcript.effective_window_ms / 1000.0, 1.0)
+        words = transcript.words
+        pause_gap_s = sum(
+            (w2.start_ms - w1.end_ms) / 1000.0
+            for w1, w2 in zip(words, words[1:])
+            if (w2.start_ms - w1.end_ms) >= 250
+        )
+        voiced_speech_s = max(
+            0.5,
+            effective_s - pause_gap_s,
+            effective_s * max(acoustic.voiced_ratio, 0.45),
+        )
+
+        wpm = _clip((transcript.word_count / effective_s) * 60.0, 0.0, 500.0) if transcript.word_count > 0 else 0.0
+        articulation_wpm = (
+            _clip((transcript.word_count / voiced_speech_s) * 60.0, 0.0, 600.0)
+            if transcript.word_count > 0
+            else 0.0
+        )
+
+        fillers_per_min = _clip((transcript.filler_count / effective_s) * 60.0, 0.0, 300.0)
+        filler_ratio = _clip(transcript.filler_count / max(transcript.word_count, 1), 0.0, 1.0)
+
+        rms_mean_dbfs = _clip(
+            voiced_rms_mean_dbfs if voiced_rms_mean_dbfs is not None else acoustic.rms_dbfs,
+            -120.0,
+            0.0,
+        )
+
+        disfluency_ratio = _clip(
+            (transcript.filler_count + transcript.repetition_count) / max(transcript.word_count, 1),
+            0.0,
+            1.0,
+        )
+        hedge_ratio = _clip(transcript.hedge_count / max(transcript.word_count, 1), 0.0, 1.0)
+        fragment_ratio = _clip(_compute_fragment_ratio(transcript), 0.0, 1.0)
+
+        clarity_index = _clip(
+            0.45 * transcript.mean_word_confidence
+            + 0.25 * (1.0 - min(1.0, 5.0 * disfluency_ratio))
+            + 0.15 * (1.0 - min(1.0, 8.0 * hedge_ratio))
+            + 0.15 * (1.0 - fragment_ratio),
+            0.0,
+            1.0,
+        )
+
+        if not has_sufficient_speech:
+            pace_passed = True
+            fluency_passed = True
+            steadiness_passed = True
+            clarity_passed = True
+            pace_score = 100.0
+            fluency_score = 100.0
+            steadiness_score = 100.0
+            clarity_score = 100.0
+        else:
+            # 1. Pace Control
+            too_fast = wpm > 180.0 or articulation_wpm > 225.0
+            too_slow = wpm < 105.0 and longest_pause_ms < 1500
+            pace_passed = not (too_fast or too_slow)
+            if 125.0 <= wpm <= 165.0:
+                pace_score = 100.0
+            elif wpm < 125.0:
+                pace_score = _clip(100.0 * (wpm - 75.0) / 50.0, 0.0, 100.0)
+            else:
+                pace_score = _clip(100.0 * (235.0 - wpm) / 70.0, 0.0, 100.0)
+
+            # 2. Fluency
+            filler_fail = (fillers_per_min >= 12.0 and filler_ratio >= 0.06) or (
+                transcript.filler_count + transcript.repetition_count >= 3
+            )
+            rep_fail = transcript.repetition_count >= 2
+            pause_fail = longest_pause_ms >= 1500 or unnatural_pause_count >= 2
+            fluency_passed = not (filler_fail or rep_fail or pause_fail)
+            fluency_score = _clip(
+                100.0
+                - 400.0 * filler_ratio
+                - 15.0 * transcript.repetition_count
+                - 25.0 * max(0.0, (longest_pause_ms - 1000.0) / 1000.0)
+                - 10.0 * unnatural_pause_count,
+                0.0,
+                100.0,
+            )
+
+            # 3. Vocal Steadiness
+            pitch_fail = (
+                acoustic.pitch_std_semitones > 5.5 or acoustic.pitch_range_p90_p10_semitones > 12.0
+            )
+            rms_fail = acoustic.rms_std_dbfs > 7.5 or acoustic.rms_drop_db >= 9.0
+            steadiness_passed = not (pitch_fail or rms_fail)
+            steadiness_score = _clip(
+                100.0
+                - 12.0 * max(0.0, acoustic.pitch_std_semitones - 4.5)
+                - 10.0 * max(0.0, acoustic.rms_std_dbfs - 5.5)
+                - 8.0 * max(0.0, acoustic.rms_drop_db - 7.0)
+                - 25.0 * max(0.0, 0.8 - acoustic.pitch_std_semitones),
+                0.0,
+                100.0,
+            )
+
+            # 4. Content Clarity (local deterministic proxy)
+            clarity_passed = not (
+                clarity_index < 0.65 or transcript.mean_word_confidence < self.clarity_word_conf_fail
+            )
+            clarity_score = round(clarity_index * 100.0, 1)
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self._last_compute_ms = elapsed_ms
+        self._compute_times_ms.append(elapsed_ms)
+
+        return DimensionMetrics(
+            t_ms=t_ms,
+            window_ms=self.window_ms,
+            has_sufficient_speech=has_sufficient_speech,
+            wpm=round(wpm, 2),
+            articulation_wpm=round(articulation_wpm, 2),
+            pace_passed=pace_passed,
+            pace_score_0_100=round(pace_score, 1),
+            fillers_per_min=round(fillers_per_min, 2),
+            filler_ratio=round(filler_ratio, 4),
+            repetition_count=transcript.repetition_count,
+            longest_pause_ms=longest_pause_ms,
+            unnatural_pause_count=unnatural_pause_count,
+            fluency_passed=fluency_passed,
+            fluency_score_0_100=round(fluency_score, 1),
+            pitch_std_semitones=round(acoustic.pitch_std_semitones, 3),
+            pitch_range_p90_p10_semitones=round(acoustic.pitch_range_p90_p10_semitones, 3),
+            rms_mean_dbfs=round(rms_mean_dbfs, 2),
+            rms_std_dbfs=round(acoustic.rms_std_dbfs, 3),
+            rms_drop_db=round(acoustic.rms_drop_db, 3),
+            steadiness_passed=steadiness_passed,
+            steadiness_score_0_100=round(steadiness_score, 1),
+            mean_word_confidence=round(transcript.mean_word_confidence, 4),
+            disfluency_ratio=round(disfluency_ratio, 4),
+            hedge_ratio=round(hedge_ratio, 4),
+            fragment_ratio=round(fragment_ratio, 4),
+            clarity_index=round(clarity_index, 4),
+            clarity_passed=clarity_passed,
+            clarity_score_0_100=round(clarity_score, 1),
+        )
