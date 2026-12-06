@@ -3,11 +3,13 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import DebriefView from "@/components/debrief-view";
+import DeliveryDetailsDrawer from "@/components/delivery-details-drawer";
 import { fmtDateLabel, loadHistory, persistHistory, questionCount, type SavedDebrief } from "@/lib/debriefs";
 
 export default function History() {
   const [items, setItems] = useState<SavedDebrief[] | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [detailsOpen, setDetailsOpen] = useState(false);
 
   useEffect(() => {
     const list = loadHistory();
@@ -91,6 +93,19 @@ export default function History() {
                   <span className="room-clock">
                     {selected.role} · {fmtDateLabel(selected.createdAt)}
                   </span>
+                  <div className="st-turn-links">
+                    <button
+                      type="button"
+                      className="dd-trigger"
+                      onClick={() => setDetailsOpen(true)}
+                      aria-label="Open delivery details"
+                    >
+                      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden="true">
+                        <path d="M2 12V8M6 12V4M10 12V6M14 12V2" />
+                      </svg>
+                      <span>Details</span>
+                    </button>
+                  </div>
                 </div>
                 <DebriefView summary={selected.summary} />
               </>
@@ -98,6 +113,25 @@ export default function History() {
           </div>
         </div>
       )}
+
+      <DeliveryDetailsDrawer
+        open={detailsOpen && !!selected}
+        onClose={() => setDetailsOpen(false)}
+        mode="debrief"
+        subtitle={selected ? `${selected.role} · ${fmtDateLabel(selected.createdAt)}` : undefined}
+        details={selected?.summary.audio?.details}
+        sessionScore={selected?.summary.audio?.session_score}
+        latestMetrics={selected?.summary.audio?.latest_metrics ?? null}
+        camera={
+          selected?.summary.review
+            ? {
+                enabled: true,
+                eye_contact_pct: selected.summary.review.stats.eye_contact_pct,
+                composed_pct: selected.summary.review.stats.composed_pct,
+              }
+            : null
+        }
+      />
     </div>
   );
 }

@@ -1,31 +1,81 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import type { FeedbackIssue, SessionSummary } from "@/lib/debriefs";
+import { openMetricsGuide } from "@/lib/metrics-guide";
+import { isQuestionBookmarked, toggleQuestionBookmark } from "@/lib/questions";
+
+function normKey(s: string): string {
+  return s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
 
 /**
- * Mistakes shown as: what you said → what went wrong → what to do instead.
+ * Mistakes shown as: what you said -> bold problem takeaway + bullets -> expandable solution bullets.
  * Used for per-answer feedback in the room and per-question feedback in the debrief.
  */
 export function FeedbackIssues({ issues }: { issues: FeedbackIssue[] }) {
   return (
     <ol className="fx-list">
-      {issues.map((issue, i) => (
-        <li key={i} className="fx-item">
-          {issue.quote && (
-            <p className="fx-quote">
-              <span className="fx-label">You said</span>
-              <q>{issue.quote}</q>
-            </p>
-          )}
-          {issue.problem && <p className="fx-problem">{issue.problem}</p>}
-          {issue.fix && (
-            <p className="fx-fix">
-              <span className="fx-label fx-label-fix">Instead</span>
-              {issue.fix}
-            </p>
-          )}
-        </li>
-      ))}
+      {issues.map((issue, i) => {
+        const rawProblemPoints = (issue.problem_points ?? [])
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const rawProblem = (issue.problem || "").trim();
+
+        let headline = "";
+        let detailPoints: string[] = [];
+        if (
+          rawProblem &&
+          rawProblemPoints.length > 1 &&
+          normKey(rawProblem) === normKey(rawProblemPoints.join(" "))
+        ) {
+          headline = rawProblemPoints[0];
+          detailPoints = rawProblemPoints.slice(1);
+        } else {
+          headline = rawProblem || rawProblemPoints[0] || "";
+          const headKey = normKey(headline);
+          detailPoints = rawProblemPoints.filter((pt) => normKey(pt) !== headKey);
+        }
+
+        const solutionPoints =
+          issue.solution_points && issue.solution_points.length > 0
+            ? issue.solution_points.filter(Boolean)
+            : issue.fix
+              ? [issue.fix]
+              : [];
+
+        return (
+          <li key={i} className="fx-item">
+            {issue.quote && (
+              <p className="fx-quote">
+                <span className="fx-label">You said</span>
+                <q>{issue.quote}</q>
+              </p>
+            )}
+            {headline && <p className="fx-problem">{headline}</p>}
+            {detailPoints.length > 0 && (
+              <ul className="fx-points">
+                {detailPoints.map((pt, j) => (
+                  <li key={j}>{pt}</li>
+                ))}
+              </ul>
+            )}
+            {solutionPoints.length > 0 && (
+              <details className="fx-solution">
+                <summary className="fx-solution-sum">
+                  <span className="fx-label fx-label-fix">Solution</span>
+                  <span className="fx-chevron" aria-hidden="true" />
+                </summary>
+                <ul className="fx-points fx-points-sol">
+                  {solutionPoints.map((pt, j) => (
+                    <li key={j}>{pt}</li>
+                  ))}
+                </ul>
+              </details>
+            )}
+          </li>
+        );
+      })}
     </ol>
   );
 }
@@ -43,6 +93,17 @@ export default function DebriefView({
   const finalVideo = summary?.review;
   const finalTranscript = summary?.audio?.transcript_text || fallbackTranscript;
   const eyeContact = finalVideo?.stats?.eye_contact_pct;
+  const [bookmarked, setBookmarked] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    const next: Record<string, boolean> = {};
+    for (const item of finalDebrief?.per_question ?? []) {
+      if (item.question) {
+        next[item.question] = isQuestionBookmarked(item.question);
+      }
+    }
+    setBookmarked(next);
+  }, [finalDebrief]);
 
   return (
     <>
@@ -52,29 +113,38 @@ export default function DebriefView({
         </p>
 
         {(finalScore || (eyeContact !== null && eyeContact !== undefined)) && (
-          <div className="st-metric-strip">
-            {finalScore && (
-              <>
+          <div className="st-metric-strip-wrap">
+            <div className="st-metric-strip">
+              {finalScore && (
+                <>
+                  <div>
+                    <span>Fluency</span>
+                    <strong>{Math.round(finalScore.fluency_score_0_100)}/100</strong>
+                  </div>
+                  <div>
+                    <span>Pace</span>
+                    <strong>{Math.round(finalScore.pace_score_0_100)}/100</strong>
+                  </div>
+                  <div>
+                    <span>Clarity</span>
+                    <strong>{Math.round(finalScore.clarity_score_0_100)}/100</strong>
+                  </div>
+                </>
+              )}
+              {eyeContact !== null && eyeContact !== undefined && (
                 <div>
-                  <span>Fluency</span>
-                  <strong>{Math.round(finalScore.fluency_score_0_100)}/100</strong>
+                  <span>Eye contact</span>
+                  <strong>{eyeContact}%</strong>
                 </div>
-                <div>
-                  <span>Pace</span>
-                  <strong>{Math.round(finalScore.pace_score_0_100)}/100</strong>
-                </div>
-                <div>
-                  <span>Clarity</span>
-                  <strong>{Math.round(finalScore.clarity_score_0_100)}/100</strong>
-                </div>
-              </>
-            )}
-            {eyeContact !== null && eyeContact !== undefined && (
-              <div>
-                <span>Eye contact</span>
-                <strong>{eyeContact}%</strong>
-              </div>
-            )}
+              )}
+            </div>
+            <button
+              type="button"
+              className="st-text-btn mg-inline-link"
+              onClick={() => openMetricsGuide()}
+            >
+              What these mean
+            </button>
           </div>
         )}
 
@@ -92,12 +162,32 @@ export default function DebriefView({
 
       {(finalDebrief?.per_question?.length ?? 0) > 0 && (
         <div className="st-pq-section">
-          {finalDebrief!.per_question.map((item, idx) => (
-            <div key={idx} className="vc-review" style={{ marginTop: 14 }}>
-              <div className="vc-summary-head">
-                <span>Question {idx + 1}</span>
-                <span className="small-print">{item.tags.join(" · ")}</span>
-              </div>
+          {finalDebrief!.per_question.map((item, idx) => {
+            const isSaved = Boolean(bookmarked[item.question]);
+            return (
+              <div key={idx} className="vc-review" style={{ marginTop: 14 }}>
+                <div className="vc-summary-head">
+                  <span>Question {idx + 1}</span>
+                  <div className="vc-summary-actions">
+                    <span className="small-print">{item.tags.join(" · ")}</span>
+                    {item.question && (
+                      <button
+                        type="button"
+                        className={`qb-star qb-star-sm${isSaved ? " active" : ""}`}
+                        onClick={() => {
+                          toggleQuestionBookmark(item.question);
+                          setBookmarked((prev) => ({
+                            ...prev,
+                            [item.question]: isQuestionBookmarked(item.question),
+                          }));
+                        }}
+                        aria-pressed={isSaved}
+                      >
+                        {isSaved ? "★ Saved" : "☆ Save to retry"}
+                      </button>
+                    )}
+                  </div>
+                </div>
               <p className="st-pq-title">{item.question}</p>
 
               {item.issues && item.issues.length > 0 ? (
@@ -108,13 +198,17 @@ export default function DebriefView({
               )}
 
               {item.stronger_rewrite && (
-                <div className="st-rewrite-box">
-                  <div className="st-rewrite-label">How a stronger answer sounds</div>
+                <details className="st-rewrite-box st-rewrite-toggle">
+                  <summary className="st-rewrite-sum">
+                    <span className="st-rewrite-label">How a stronger answer sounds</span>
+                    <span className="fx-chevron" aria-hidden="true" />
+                  </summary>
                   <p>{item.stronger_rewrite}</p>
-                </div>
+                </details>
               )}
-            </div>
-          ))}
+              </div>
+            );
+          })}
         </div>
       )}
 

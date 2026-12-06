@@ -2,11 +2,13 @@
 
 import type { VideoInterviewerReview } from "@/components/video-coach-camera";
 
-/** One concrete mistake: the exact words, what was wrong, and what to say or do instead. */
+/** One concrete mistake: the exact words, bulleted issues, and bulleted solutions. */
 export interface FeedbackIssue {
   quote: string;
   problem: string;
   fix: string;
+  problem_points?: string[];
+  solution_points?: string[];
 }
 
 export interface DebriefQuestionItem {
@@ -36,10 +38,56 @@ export interface SessionScore {
   clarity_score_0_100: number;
 }
 
+export interface TelemetryPoint {
+  t_ms: number;
+  wpm: number;
+  articulation_wpm?: number;
+  fillers_per_min?: number;
+  longest_pause_ms?: number;
+  pitch_std_semitones?: number;
+  rms_drop_db?: number;
+  clarity_score_0_100?: number;
+  has_sufficient_speech: boolean;
+}
+
+export interface PauseEvent {
+  start_ms: number;
+  end_ms: number;
+  duration_ms: number;
+}
+
+export interface AudioDeliveryDetails {
+  telemetry: TelemetryPoint[];
+  pauses: PauseEvent[];
+  longest_pause_ms: number;
+  total_pauses: number;
+  filler_breakdown: Record<string, number>;
+  total_fillers: number;
+  avg_wpm: number | null;
+  fillers_per_min: number;
+}
+
+export interface LiveCameraStats {
+  enabled?: boolean;
+  calibrating?: boolean;
+  eye_contact_pct: number | null;
+  composed_pct: number | null;
+}
+
+export interface LiveMetricsSnapshot {
+  has_sufficient_speech?: boolean;
+  pace?: { wpm: number; passed?: boolean; score_0_100: number };
+  fluency?: { fillers_per_min: number; longest_pause_ms: number; passed?: boolean; score_0_100: number };
+  steadiness?: { rms_drop_db: number; pitch_std_semitones: number; passed?: boolean; score_0_100: number };
+  clarity?: { passed?: boolean; score_0_100: number };
+}
+
 export interface SessionSummary {
   debrief: InterviewDebrief | null;
   audio: {
     session_score?: SessionScore | null;
+    latest_metrics?: LiveMetricsSnapshot | null;
+    details?: AudioDeliveryDetails | null;
     transcript_text?: string;
     word_count?: number;
   } | null;
