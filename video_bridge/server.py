@@ -43,17 +43,30 @@ try:
 except ImportError:
     pass
 
-from audio_runner import AudioSessionRunner  # noqa: E402
-from interviewer import (  # noqa: E402
-    build_full_debrief,
-    evaluate_answer_fast,
-    extract_resume_text,
-    generate_interview_plan,
-    is_gemini_configured,
-)
-from review import build_interviewer_review, summarize_first_impression  # noqa: E402
-from signals import CalibratedSignalTracker  # noqa: E402
-from tts_engine import DEFAULT_VOICE_ID, get_tts_engine, split_tts_sentences  # noqa: E402
+if __package__:
+    from .audio_runner import AudioSessionRunner  # noqa: E402
+    from .interviewer import (  # noqa: E402
+        build_full_debrief,
+        evaluate_answer_fast,
+        extract_resume_text,
+        generate_interview_plan,
+        is_gemini_configured,
+    )
+    from .review import build_interviewer_review, summarize_first_impression  # noqa: E402
+    from .signals import CalibratedSignalTracker  # noqa: E402
+    from .tts_engine import DEFAULT_VOICE_ID, get_tts_engine, split_tts_sentences  # noqa: E402
+else:
+    from audio_runner import AudioSessionRunner  # noqa: E402
+    from interviewer import (  # noqa: E402
+        build_full_debrief,
+        evaluate_answer_fast,
+        extract_resume_text,
+        generate_interview_plan,
+        is_gemini_configured,
+    )
+    from review import build_interviewer_review, summarize_first_impression  # noqa: E402
+    from signals import CalibratedSignalTracker  # noqa: E402
+    from tts_engine import DEFAULT_VOICE_ID, get_tts_engine, split_tts_sentences  # noqa: E402
 from video.coach import FeedbackEngine, RatingAggregator  # noqa: E402
 from video.detectors import (  # noqa: E402
     Baseline,
@@ -229,6 +242,7 @@ class CoachSession:
         self._suppress_frame_autostart = False
         self.audio_active = False
         self.video_enabled = True
+        self.session_mode = "adaptive"
         self.session_context = ""
         self.resume_text = ""
         self.key_terms = ""
@@ -420,6 +434,7 @@ class CoachSession:
         spoken_delivery_cues: bool = True,
         cue_timing: str = "natural",
         auto_calibrate_frames: int = 12,
+        mode: str = "adaptive",
     ) -> dict[str, Any]:
         self.audio.stop(export_transcript=False)
 
@@ -461,6 +476,7 @@ class CoachSession:
             self._suppress_frame_autostart = False
             self.active = True
             self.video_enabled = bool(video_enabled)
+            self.session_mode = "free" if str(mode or "").strip().lower() == "free" else "adaptive"
             self.audio_active = bool(audio_start_res and audio_start_res.get("ok"))
             self.session_context = str(context or "").strip()
             self.key_terms = str(key_terms or "").strip()
@@ -489,6 +505,7 @@ class CoachSession:
                 "calibrating": True,
                 "observing": self.observing,
                 "segment": self.current_segment,
+                "mode": self.session_mode,
                 "video_enabled": self.video_enabled,
                 "audio": audio_start_res,
                 "audio_active": self.audio_active,
@@ -743,6 +760,7 @@ class CoachSession:
         question: str = "",
         is_followup: bool = False,
         turn_index: int = 0,
+        followup_index: int = 0,
         segment: str = "",
     ) -> dict[str, Any]:
         audio_ms = self.audio.current_t_ms()
@@ -750,10 +768,14 @@ class CoachSession:
             role_ctx = self.session_context
             resume_ctx = self.resume_text
             terms_ctx = self.key_terms
+            fu_idx = max(0, int(followup_index or 0)) if is_followup else 0
             video_ms = int((time.time() - self.t0) * 1000) if self.active else 0
-            seg_name = str(
-                segment or (f"Follow-up {int(turn_index) + 1}" if is_followup else f"Question {int(turn_index) + 1}")
-            )
+            if segment:
+                seg_name = str(segment)
+            elif self.session_mode == "free":
+                seg_name = f"Free practice · Follow-up {fu_idx + 1}" if is_followup else "Free practice · Opening pitch"
+            else:
+                seg_name = f"Follow-up {int(turn_index) + 1}" if is_followup else f"Question {int(turn_index) + 1}"
             if seg_name != self.current_segment:
                 self.current_segment = seg_name
                 if self.active:
@@ -762,6 +784,7 @@ class CoachSession:
                 "question": str(question or ""),
                 "is_followup": bool(is_followup),
                 "turn_index": int(turn_index),
+                "followup_index": fu_idx,
                 "audio_start_ms": audio_ms,
                 "video_start_ms": max(0, video_ms),
             }
@@ -791,12 +814,52 @@ class CoachSession:
         ok_cnt = sum(1 for g in gaze_frames if not g.get("away"))
         return round((ok_cnt / len(gaze_frames)) * 100)
 
+    def _build_thread_history(
+        self,
+        t_idx: int,
+        *,
+        before_followup_index: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Build ordered thread history (opening + prior answered follow-ups). Caller must hold self._lock."""
+        turn = next((r for r in self.turns if r.get("turn_index") == t_idx), None)
+        if not turn:
+            return []
+        history: list[dict[str, Any]] = []
+        root_ans = str(turn.get("answer_text") or "").strip()
+        if turn.get("question") or root_ans:
+            history.append(
+                {
+                    "question": str(turn.get("question") or ""),
+                    "answer_text": root_ans,
+                }
+            )
+        raw_fus = turn.get("followups") or []
+        ordered_fus = sorted(
+            (fu for fu in raw_fus if isinstance(fu, dict)),
+            key=lambda fu: int(fu.get("followup_index", 0)),
+        )
+        for fu in ordered_fus:
+            idx = int(fu.get("followup_index", 0))
+            if before_followup_index is not None and idx >= before_followup_index:
+                continue
+            ans = str(fu.get("answer_text") or "").strip()
+            if not ans:
+                continue
+            history.append(
+                {
+                    "question": str(fu.get("question") or ""),
+                    "answer_text": ans,
+                }
+            )
+        return history
+
     def _evaluate_and_record_turn(
         self,
         *,
         q_text: str,
         followup_flag: bool,
         t_idx: int,
+        followup_index: int = 0,
         audio_start: int,
         audio_end: int | None = None,
         video_start: int,
@@ -821,12 +884,24 @@ class CoachSession:
             "pause_before": audio_slice.get("pause_before") or "",
             "pause_after": audio_slice.get("pause_after") or "",
         }
+        fu_idx = max(0, int(followup_index or 0)) if followup_flag else 0
+        with self._lock:
+            session_mode = self.session_mode
+            thread_history = (
+                self._build_thread_history(t_idx, before_followup_index=fu_idx)
+                if followup_flag
+                else []
+            )
+
         fb = evaluate_answer_fast(
             question=q_text,
             answer_text=audio_slice["answer_text"],
             delivery=delivery,
             role=role,
             is_followup=followup_flag,
+            session_mode=session_mode,
+            followup_index=fu_idx,
+            thread_history=thread_history,
         )
 
         with self._lock:
@@ -835,8 +910,29 @@ class CoachSession:
                 None,
             )
             if followup_flag and match_idx is not None:
-                self.turns[match_idx]["followup_answer"] = audio_slice["answer_text"]
-                self.turns[match_idx]["followup_feedback"] = fb
+                turn_rec = self.turns[match_idx]
+                followups = turn_rec.setdefault("followups", [])
+                ans_clean = str(audio_slice.get("answer_text") or "").strip()
+                if ans_clean:
+                    fu_entry = {
+                        "followup_index": fu_idx,
+                        "question": q_text,
+                        "answer_text": audio_slice["answer_text"],
+                        "delivery": delivery,
+                        "feedback": fb,
+                    }
+                    existing_slot = next(
+                        (i for i, item in enumerate(followups) if int(item.get("followup_index", -1)) == fu_idx),
+                        None,
+                    )
+                    if existing_slot is not None:
+                        followups[existing_slot] = fu_entry
+                    else:
+                        followups.append(fu_entry)
+                        followups.sort(key=lambda item: int(item.get("followup_index", 0)))
+                    turn_rec["followup_answer"] = followups[0]["answer_text"]
+                    turn_rec["followup_feedback"] = followups[0]["feedback"]
+                turn_rec["followup_question"] = fb.get("followup_question") or q_text
             else:
                 record = {
                     "turn_index": t_idx,
@@ -844,6 +940,7 @@ class CoachSession:
                     "answer_text": audio_slice["answer_text"],
                     "delivery": delivery,
                     "feedback": fb,
+                    "followups": [],
                     "followup_question": fb.get("followup_question", ""),
                     "followup_answer": "",
                 }
@@ -854,12 +951,20 @@ class CoachSession:
 
         return audio_slice, delivery, fb
 
-    def turn_finish(self, question: str = "", is_followup: bool = False, turn_index: int = 0) -> dict[str, Any]:
+    def turn_finish(
+        self,
+        question: str = "",
+        is_followup: bool = False,
+        turn_index: int = 0,
+        followup_index: int | None = None,
+    ) -> dict[str, Any]:
         with self._lock:
             active = self.active_turn or {}
             q_text = str(question or active.get("question") or "")
             followup_flag = bool(is_followup or active.get("is_followup"))
             t_idx = int(active.get("turn_index", turn_index))
+            raw_fu_idx = active.get("followup_index", 0) if followup_index is None else followup_index
+            fu_idx = max(0, int(raw_fu_idx or 0)) if followup_flag else 0
             audio_start = int(active.get("audio_start_ms", 0))
             video_start = int(active.get("video_start_ms", 0))
             video_end = int((time.time() - self.t0) * 1000) if self.active else video_start
@@ -887,6 +992,7 @@ class CoachSession:
             q_text=q_text,
             followup_flag=followup_flag,
             t_idx=t_idx,
+            followup_index=fu_idx,
             audio_start=audio_start,
             audio_end=audio_end,
             video_start=video_start,
@@ -909,6 +1015,7 @@ class CoachSession:
             "delivery": delivery,
             "feedback": fb,
             "is_followup": followup_flag,
+            "followup_index": fu_idx,
         }
 
     def end_session(self) -> dict[str, Any]:
@@ -917,6 +1024,7 @@ class CoachSession:
             pending_turn = dict(self.active_turn) if self.active_turn else None
             self.active_turn = None
             role_snapshot = self.session_context
+            session_mode_snapshot = self.session_mode
             audio_running = bool(self.audio_active or self.audio.is_running)
             session_active = self.active
             video_end_now = int((time.time() - self.t0) * 1000) if session_active else 0
@@ -924,11 +1032,12 @@ class CoachSession:
         if pending_turn and audio_running:
             audio_end_now = self.audio.wait_for_stt_flush(2.5)
             preview_slice = self.audio.get_turn_slice(int(pending_turn.get("audio_start_ms", 0)), end_ms=audio_end_now)
-            if preview_slice["word_count"] > 0 or not self.turns:
+            if preview_slice["word_count"] > 0 or (not pending_turn.get("is_followup") and not self.turns):
                 self._evaluate_and_record_turn(
                     q_text=str(pending_turn.get("question") or ""),
                     followup_flag=bool(pending_turn.get("is_followup")),
                     t_idx=int(pending_turn.get("turn_index", 0)),
+                    followup_index=int(pending_turn.get("followup_index", 0)),
                     audio_start=int(pending_turn.get("audio_start_ms", 0)),
                     audio_end=audio_end_now,
                     video_start=int(pending_turn.get("video_start_ms", 0)),
@@ -1058,6 +1167,7 @@ class CoachSession:
                     resume_text=resume_snapshot,
                     audio_summary=audio_res,
                     video_review=review,
+                    session_mode=session_mode_snapshot,
                 )
                 with open(os.path.join(session_out_abs, "interview_debrief.json"), "w", encoding="utf-8") as f:
                     json.dump(debrief, f, indent=2, ensure_ascii=False, default=_json_default)
@@ -1250,6 +1360,7 @@ def create_app(
             spoken_delivery_cues=body.get("spoken_delivery_cues", True),
             cue_timing=body.get("cue_timing", "natural"),
             auto_calibrate_frames=body.get("auto_calibrate_frames", 12),
+            mode=body.get("mode", "adaptive"),
         )
         return _json_response(res)
 
@@ -1292,6 +1403,7 @@ def create_app(
             question=body.get("question", ""),
             is_followup=body.get("is_followup", False),
             turn_index=body.get("turn_index", 0),
+            followup_index=body.get("followup_index", 0),
             segment=body.get("segment", ""),
         )
         return _json_response(res)
@@ -1303,6 +1415,7 @@ def create_app(
             question=body.get("question", ""),
             is_followup=body.get("is_followup", False),
             turn_index=body.get("turn_index", 0),
+            followup_index=body.get("followup_index"),
         )
         return _json_response(res)
 

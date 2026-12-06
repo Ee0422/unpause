@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import type { FeedbackIssue, SessionSummary } from "@/lib/debriefs";
+import { normalizeFollowups, type FeedbackIssue, type SessionSummary } from "@/lib/debriefs";
 import { openMetricsGuide } from "@/lib/metrics-guide";
 import { isQuestionBookmarked, toggleQuestionBookmark } from "@/lib/questions";
 
@@ -101,6 +101,11 @@ export default function DebriefView({
       if (item.question) {
         next[item.question] = isQuestionBookmarked(item.question);
       }
+      for (const fu of normalizeFollowups(item)) {
+        if (fu.question) {
+          next[fu.question] = isQuestionBookmarked(fu.question);
+        }
+      }
     }
     setBookmarked(next);
   }, [finalDebrief]);
@@ -164,10 +169,17 @@ export default function DebriefView({
         <div className="st-pq-section">
           {finalDebrief!.per_question.map((item, idx) => {
             const isSaved = Boolean(bookmarked[item.question]);
+            const followups = normalizeFollowups(item);
+            const isFreeMode = finalDebrief?.session_mode === "free";
+            const rootTitle = isFreeMode
+              ? idx === 0
+                ? "Opening Pitch"
+                : `Opening Pitch ${idx + 1}`
+              : `Question ${idx + 1}`;
             return (
               <div key={idx} className="vc-review" style={{ marginTop: 14 }}>
                 <div className="vc-summary-head">
-                  <span>Question {idx + 1}</span>
+                  <span>{rootTitle}</span>
                   <div className="vc-summary-actions">
                     <span className="small-print">{item.tags.join(" · ")}</span>
                     {item.question && (
@@ -188,24 +200,79 @@ export default function DebriefView({
                     )}
                   </div>
                 </div>
-              <p className="st-pq-title">{item.question}</p>
+                <p className="st-pq-title">{item.question}</p>
 
-              {item.issues && item.issues.length > 0 ? (
-                <FeedbackIssues issues={item.issues} />
-              ) : (
-                // Debriefs saved before quote-anchored feedback existed.
-                <FeedbackIssues issues={[{ quote: "", problem: item.what_was_missing, fix: "" }]} />
-              )}
+                {item.issues && item.issues.length > 0 ? (
+                  <FeedbackIssues issues={item.issues} />
+                ) : (
+                  // Debriefs saved before quote-anchored feedback existed.
+                  <FeedbackIssues issues={[{ quote: "", problem: item.what_was_missing, fix: "" }]} />
+                )}
 
-              {item.stronger_rewrite && (
-                <details className="st-rewrite-box st-rewrite-toggle">
-                  <summary className="st-rewrite-sum">
-                    <span className="st-rewrite-label">How a stronger answer sounds</span>
-                    <span className="fx-chevron" aria-hidden="true" />
-                  </summary>
-                  <p>{item.stronger_rewrite}</p>
-                </details>
-              )}
+                {item.stronger_rewrite && (
+                  <details className="st-rewrite-box st-rewrite-toggle">
+                    <summary className="st-rewrite-sum">
+                      <span className="st-rewrite-label">How a stronger answer sounds</span>
+                      <span className="fx-chevron" aria-hidden="true" />
+                    </summary>
+                    <p>{item.stronger_rewrite}</p>
+                  </details>
+                )}
+
+                {followups.length > 0 && (
+                  <div className="st-fu-list">
+                    {followups.map((fu, fIdx) => {
+                      const fuSaved = Boolean(fu.question && bookmarked[fu.question]);
+                      const fuHeading =
+                        isFreeMode || followups.length > 1 ? `Follow-up ${fIdx + 1}` : "Follow-up";
+                      const fuIssues =
+                        fu.issues && fu.issues.length > 0
+                          ? fu.issues
+                          : fu.what_was_missing
+                            ? [{ quote: "", problem: fu.what_was_missing, fix: "" }]
+                            : [{ quote: fu.answer_text, problem: "", fix: "" }];
+                      return (
+                        <div key={fIdx} className="st-fu-item">
+                          <div className="vc-summary-head st-fu-head">
+                            <span>{fuHeading}</span>
+                            <div className="vc-summary-actions">
+                              {fu.tags && fu.tags.length > 0 && (
+                                <span className="small-print">{fu.tags.join(" · ")}</span>
+                              )}
+                              {fu.question && (
+                                <button
+                                  type="button"
+                                  className={`qb-star qb-star-sm${fuSaved ? " active" : ""}`}
+                                  onClick={() => {
+                                    toggleQuestionBookmark(fu.question);
+                                    setBookmarked((prev) => ({
+                                      ...prev,
+                                      [fu.question]: isQuestionBookmarked(fu.question),
+                                    }));
+                                  }}
+                                  aria-pressed={fuSaved}
+                                >
+                                  {fuSaved ? "★ Saved" : "☆ Save to retry"}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          <p className="st-fu-title">{fu.question}</p>
+                          <FeedbackIssues issues={fuIssues} />
+                          {fu.stronger_rewrite && (
+                            <details className="st-rewrite-box st-rewrite-toggle">
+                              <summary className="st-rewrite-sum">
+                                <span className="st-rewrite-label">How a stronger answer sounds</span>
+                                <span className="fx-chevron" aria-hidden="true" />
+                              </summary>
+                              <p>{fu.stronger_rewrite}</p>
+                            </details>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             );
           })}

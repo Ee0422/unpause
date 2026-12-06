@@ -11,12 +11,22 @@ export interface FeedbackIssue {
   solution_points?: string[];
 }
 
+export interface DebriefFollowupItem {
+  question: string;
+  answer_text: string;
+  tags?: string[];
+  issues?: FeedbackIssue[];
+  what_was_missing?: string;
+  stronger_rewrite?: string;
+}
+
 export interface DebriefQuestionItem {
   question: string;
   issues?: FeedbackIssue[];
   answer_text: string;
-  followup_question: string;
-  followup_answer: string;
+  followup_question?: string;
+  followup_answer?: string;
+  followups?: DebriefFollowupItem[];
   tags: string[];
   what_worked: string;
   what_was_missing: string;
@@ -24,6 +34,7 @@ export interface DebriefQuestionItem {
 }
 
 export interface InterviewDebrief {
+  session_mode?: "free" | "adaptive";
   overall_impression: string;
   strengths: string[];
   priorities: string[];
@@ -141,6 +152,28 @@ export function fmtDateLabel(iso: string) {
   }
 }
 
+export function normalizeFollowups(item: DebriefQuestionItem): DebriefFollowupItem[] {
+  if (Array.isArray(item.followups)) {
+    return item.followups.filter((fu) => Boolean(fu && (fu.answer_text || "").trim()));
+  }
+  const legacyQ = (item.followup_question || "").trim();
+  const legacyA = (item.followup_answer || "").trim();
+  if (legacyQ && legacyA) {
+    return [
+      {
+        question: legacyQ,
+        answer_text: legacyA,
+        tags: [],
+        issues: [],
+        what_was_missing: "",
+        stronger_rewrite: "",
+      },
+    ];
+  }
+  return [];
+}
+
 export function questionCount(item: SavedDebrief): number {
-  return item.summary.debrief?.per_question?.length ?? 0;
+  const perQuestion = item.summary.debrief?.per_question ?? [];
+  return perQuestion.reduce((total, q) => total + 1 + normalizeFollowups(q).length, 0);
 }
