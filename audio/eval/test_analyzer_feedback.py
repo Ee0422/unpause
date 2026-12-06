@@ -23,6 +23,7 @@ from audio.schemas import AcousticFeatures, DisfluencyHit, TranscriptWindow, Wor
 def _make_acoustic(
     t_ms: int,
     *,
+    window_ms: int = 8000,
     is_speech: bool = True,
     voiced_ratio: float = 0.80,
     voiced_frame_count: int = 120,
@@ -35,7 +36,7 @@ def _make_acoustic(
 ) -> AcousticFeatures:
     return AcousticFeatures(
         t_ms=t_ms,
-        window_ms=10000,
+        window_ms=window_ms,
         is_speech=is_speech,
         speech_prob=0.92 if is_speech else 0.05,
         rms_dbfs=rms_dbfs,
@@ -53,19 +54,19 @@ def _make_acoustic(
 def _make_transcript(
     t_ms: int,
     *,
-    effective_window_ms: int = 10000,
-    word_count: int = 24,
+    effective_window_ms: int = 8000,
+    word_count: int = 20,
     filler_count: int = 0,
     repetition_count: int = 0,
     hedge_count: int = 0,
     mean_word_confidence: float = 0.90,
 ) -> TranscriptWindow:
-    win_start = max(0, t_ms - 10000)
+    win_start = max(0, t_ms - 8000)
     words = tuple(
         WordToken(
             word="word",
-            start_ms=win_start + i * 350,
-            end_ms=win_start + i * 350 + 250,
+            start_ms=win_start + i * 320,
+            end_ms=win_start + i * 320 + 220,
             probability=mean_word_confidence,
         )
         for i in range(word_count)
@@ -159,6 +160,34 @@ class TestStage2Analyzer(unittest.TestCase):
         self.assertIn("filler_word", types)
         self.assertTrue(all(ev["source"] == "audio" for ev in loaded))
 
+    def test_tts_mute_excluded_from_rolling_wpm_prevents_fake_slow_pace(self) -> None:
+        analyzer = RollingAnalyzer(window_ms=8000)
+        # 11 words spoken across 5,500 ms ungated inside an 8,000 ms window (2,500 ms TTS mute) = 120.0 WPM
+        policy = CoachingPolicy()
+        for t_ms in (8000, 10000, 12000):
+            m = analyzer.evaluate(
+                t_ms=t_ms,
+                acoustic=_make_acoustic(t_ms=t_ms),
+                transcript=_make_transcript(t_ms=t_ms, effective_window_ms=8000, word_count=11),
+                gated_tts_ms=2500,
+            )
+            self.assertTrue(m.has_sufficient_speech)
+            self.assertAlmostEqual(m.wpm, 120.0, delta=0.5)
+            self.assertTrue(m.pace_passed)
+            self.assertIsNone(policy.on_hop(m))
+
+        self.assertEqual([e for e in policy.delivered_events if e.dimension == "pace"], [])
+
+        # When TTS mute leaves < 4,000 ms ungated speech in the window, rate gates stay neutral.
+        m_insufficient = analyzer.evaluate(
+            t_ms=14000,
+            acoustic=_make_acoustic(t_ms=14000),
+            transcript=_make_transcript(t_ms=14000, effective_window_ms=8000, word_count=7),
+            gated_tts_ms=4500,
+        )
+        self.assertFalse(m_insufficient.has_sufficient_speech)
+        self.assertTrue(m_insufficient.pace_passed)
+
 
 class TestStage3FeedbackPolicy(unittest.TestCase):
     def setUp(self) -> None:
@@ -171,27 +200,41 @@ class TestStage3FeedbackPolicy(unittest.TestCase):
         return self.analyzer.evaluate(
             t_ms=t_ms,
             acoustic=_make_acoustic(t_ms=t_ms),
-            transcript=_make_transcript(t_ms=t_ms, word_count=24),
+            transcript=_make_transcript(t_ms=t_ms, word_count=20),  # 150.0 WPM
         )
 
-    def _fast_metrics(self, t_ms: int) -> object:
+    def _mild_fast_metrics(self, t_ms: int) -> object:
         return self.analyzer.evaluate(
             t_ms=t_ms,
             acoustic=_make_acoustic(t_ms=t_ms),
-            transcript=_make_transcript(t_ms=t_ms, word_count=34),  # 204 WPM
+            transcript=_make_transcript(t_ms=t_ms, word_count=25),  # 187.5 WPM (mild: >180, <195)
+        )
+
+    def _extreme_fast_metrics(self, t_ms: int) -> object:
+        return self.analyzer.evaluate(
+            t_ms=t_ms,
+            acoustic=_make_acoustic(t_ms=t_ms),
+            transcript=_make_transcript(t_ms=t_ms, word_count=28),  # 210.0 WPM (extreme: >=195)
         )
 
     def test_consecutive_persistence_ignores_single_blip_triggers_on_two(self) -> None:
-        # Single blip followed by recovery -> 0 triggers
-        self.assertIsNone(self.policy.on_hop(self._fast_metrics(6000)))
+        # Single mild blip followed by recovery -> 0 triggers
+        self.assertIsNone(self.policy.on_hop(self._mild_fast_metrics(6000)))
         self.assertIsNone(self.policy.on_hop(self._steady_metrics(8000)))
 
-        # Two consecutive failing hops -> triggers at 12000 ms
-        self.assertIsNone(self.policy.on_hop(self._fast_metrics(10000)))
-        ev = self.policy.on_hop(self._fast_metrics(12000))
+        # Two consecutive mild failing hops -> triggers at 12000 ms
+        self.assertIsNone(self.policy.on_hop(self._mild_fast_metrics(10000)))
+        ev = self.policy.on_hop(self._mild_fast_metrics(12000))
         self.assertIsNotNone(ev)
         assert ev is not None
         self.assertEqual(ev.dimension, "pace")
+        self.assertEqual(ev.reason_code, "pace_too_fast")
+
+    def test_severity_tiered_persistence_extreme_vs_mild(self) -> None:
+        # Extreme pace (>= 195 WPM) triggers immediately on 1st failing hop.
+        ev = self.policy.on_hop(self._extreme_fast_metrics(6000))
+        self.assertIsNotNone(ev)
+        assert ev is not None
         self.assertEqual(ev.reason_code, "pace_too_fast")
 
     def test_repeated_words_interrupt_at_once_and_name_the_word(self) -> None:
@@ -219,25 +262,57 @@ class TestStage3FeedbackPolicy(unittest.TestCase):
         self.assertIsNone(self.policy.on_hop(self._steady_metrics(24000), repetitions=[rep(23000, "was was")]))
 
     def test_three_in_30s_non_consecutive_persistence(self) -> None:
-        # Isolated blips within 30s: fail at 6s, pass at 8s, fail at 14s, pass at 16s, fail at 22s -> trigger!
-        self.assertIsNone(self.policy.on_hop(self._fast_metrics(6000)))
+        # Isolated mild blips within 30s: fail at 6s, pass at 8s, fail at 14s, pass at 16s, fail at 22s -> trigger!
+        self.assertIsNone(self.policy.on_hop(self._mild_fast_metrics(6000)))
         self.assertIsNone(self.policy.on_hop(self._steady_metrics(8000)))
-        self.assertIsNone(self.policy.on_hop(self._fast_metrics(14000)))
+        self.assertIsNone(self.policy.on_hop(self._mild_fast_metrics(14000)))
         self.assertIsNone(self.policy.on_hop(self._steady_metrics(16000)))
-        ev = self.policy.on_hop(self._fast_metrics(22000))
+        ev = self.policy.on_hop(self._mild_fast_metrics(22000))
         self.assertIsNotNone(ev)
         assert ev is not None
         self.assertEqual(ev.dimension, "pace")
 
         # Spread > 30s should NOT trigger: reset and test 6s, 20s, 40s (window cuts off 6s by 40s)
         self.policy.reset()
-        self.assertIsNone(self.policy.on_hop(self._fast_metrics(6000)))
+        self.assertIsNone(self.policy.on_hop(self._mild_fast_metrics(6000)))
         self.assertIsNone(self.policy.on_hop(self._steady_metrics(8000)))
-        self.assertIsNone(self.policy.on_hop(self._fast_metrics(20000)))
+        self.assertIsNone(self.policy.on_hop(self._mild_fast_metrics(20000)))
         self.assertIsNone(self.policy.on_hop(self._steady_metrics(22000)))
-        self.assertIsNone(self.policy.on_hop(self._fast_metrics(40000)))
+        self.assertIsNone(self.policy.on_hop(self._mild_fast_metrics(40000)))
 
-    def test_discrete_pause_rule_and_2500ms_stall_override(self) -> None:
+    def test_live_stall_requires_prior_speech_and_3000ms_threshold(self) -> None:
+        # Pre-speech silence (before any active speech) must NEVER trigger live stall.
+        for step_ms in range(0, 5000, 250):
+            ev = self.policy.on_dsp_tick(
+                t_ms=step_ms,
+                acoustic=_make_acoustic(
+                    t_ms=step_ms,
+                    is_speech=False,
+                    voiced_ratio=0.0,
+                    voiced_frame_count=0,
+                    active_pause_ms=step_ms,
+                ),
+            )
+            self.assertIsNone(ev)
+
+        # Once active speech has been seen, 2600 ms is below 3000 ms stall threshold; >= 3000 ms fires critical.
+        self.policy.on_vad_frame(5100, is_speech=True, tts=self.tts)
+        ev_2600 = self.policy.on_dsp_tick(
+            t_ms=7700,
+            acoustic=_make_acoustic(t_ms=7700, is_speech=False, voiced_frame_count=20, active_pause_ms=2600),
+        )
+        self.assertIsNone(ev_2600)
+
+        ev_3100 = self.policy.on_dsp_tick(
+            t_ms=8200,
+            acoustic=_make_acoustic(t_ms=8200, is_speech=False, voiced_frame_count=20, active_pause_ms=3100),
+        )
+        self.assertIsNotNone(ev_3100)
+        assert ev_3100 is not None
+        self.assertEqual(ev_3100.reason_code, "fluency_long_pause")
+        self.assertEqual(ev_3100.severity, "critical")
+
+    def test_discrete_pause_rule_and_3000ms_stall_override(self) -> None:
         # Single 1,800 ms pause does NOT trigger even across multiple hops
         p1 = PauseInterval(start_ms=5000, end_ms=6800, duration_ms=1800)
         m1 = self.analyzer.evaluate(8000, _make_acoustic(8000), _make_transcript(8000), [p1])
@@ -254,35 +329,34 @@ class TestStage3FeedbackPolicy(unittest.TestCase):
         self.assertEqual(ev.reason_code, "fluency_long_pause")
         self.assertEqual(ev.severity, "warning")
 
-        # Single >= 2,500 ms live stall triggers immediately with severity='critical'
+        # Single >= 3,000 ms live stall triggers immediately with severity='critical' once speech was seen
         self.policy.reset()
         m_stall = self.analyzer.evaluate(
             12000,
-            _make_acoustic(12000, is_speech=False, active_pause_ms=2600),
+            _make_acoustic(12000, is_speech=False, active_pause_ms=3100),
             _make_transcript(12000),
         )
-        ev_stall = self.policy.on_hop(m_stall, active_pause_ms=2600)
+        ev_stall = self.policy.on_hop(m_stall, active_pause_ms=3100)
         self.assertIsNotNone(ev_stall)
         assert ev_stall is not None
         self.assertEqual(ev_stall.reason_code, "fluency_long_pause")
         self.assertEqual(ev_stall.severity, "critical")
 
     def test_priority_tie_breaking_and_cooldowns(self) -> None:
-        # Simultaneous fluency (fillers) + pace + steadiness + clarity failure -> fluency wins
+        # Simultaneous fluency (fillers) + pace + steadiness + clarity failure -> fluency wins first
         def _all_fail(t_ms: int):
             return self.analyzer.evaluate(
                 t_ms=t_ms,
-                acoustic=_make_acoustic(t_ms, rms_drop_db=11.0, pitch_std_semitones=6.5),
-                transcript=_make_transcript(t_ms, word_count=34, filler_count=4, mean_word_confidence=0.40),
+                acoustic=_make_acoustic(t_ms, rms_drop_db=11.5, pitch_std_semitones=6.6),
+                transcript=_make_transcript(t_ms, word_count=28, filler_count=4, mean_word_confidence=0.40),
             )
 
-        self.assertIsNone(self.policy.on_hop(_all_fail(6000)))
         ev = self.policy.on_hop(_all_fail(8000))
         self.assertIsNotNone(ev)
         assert ev is not None
         self.assertEqual(ev.dimension, "fluency")
 
-        # Deliver at 8400 ms gap -> mock TTS speaks 8400..9440 -> global cooldown until 19440, fluency until 28400
+        # Deliver at ~8352 ms gap -> mock TTS speaks ~1120 ms -> global cooldown (~6s) until ~15472 ms
         delivered = None
         for step in range(12):
             delivered = self.policy.on_vad_frame(8032 + step * 32, is_speech=False, tts=self.tts)
@@ -290,41 +364,102 @@ class TestStage3FeedbackPolicy(unittest.TestCase):
                 break
         self.assertIsNotNone(delivered)
 
-        # Within 10s global cooldown (t=12000..18000) -> suppressed
-        self.assertIsNone(self.policy.on_hop(_all_fail(12000)))
+        # Within 6s global cooldown (t=10000..14000) -> suppressed
+        self.assertIsNone(self.policy.on_hop(_all_fail(10000)))
         self.assertIsNone(self.policy.on_hop(_all_fail(14000)))
 
-        # Past 10s global cooldown (t=20000) while fluency still in 20s dim cooldown -> pace (priority #2) wins!
-        ev2 = self.policy.on_hop(_all_fail(20000))
+        # Past 6s global cooldown (t=16000) while fluency_filler is in 15s cooldown -> pace rotates in!
+        ev2 = self.policy.on_hop(_all_fail(16000))
         self.assertIsNotNone(ev2)
         assert ev2 is not None
         self.assertEqual(ev2.dimension, "pace")
 
+    def test_cue_diversity_anti_starvation_dual_fault_35s(self) -> None:
+        # Scenario A: Repeated 1,700 ms pauses + frequent fillers over 35 s -> BOTH pauses & fillers must fire.
+        pauses_seq: list[PauseInterval] = []
+        pause_windows = [(6000, 7700), (14000, 15700), (22000, 23700), (30000, 31700)]
+        for t_ms in range(0, 36000, 32):
+            active_p = 0
+            in_pause = False
+            for ps, pe in pause_windows:
+                if ps <= t_ms < pe:
+                    in_pause = True
+                    active_p = t_ms - ps
+                elif t_ms >= pe and PauseInterval(ps, pe, pe - ps) not in pauses_seq:
+                    pauses_seq.append(PauseInterval(ps, pe, pe - ps))
+            if t_ms > 0 and t_ms % 2000 == 0:
+                m = self.analyzer.evaluate(
+                    t_ms=t_ms,
+                    acoustic=_make_acoustic(t_ms, is_speech=not in_pause, active_pause_ms=active_p),
+                    transcript=_make_transcript(t_ms, word_count=18, filler_count=4),
+                    recent_pauses=pauses_seq,
+                )
+                self.policy.on_hop(m, recent_pauses=pauses_seq, active_pause_ms=active_p)
+            self.policy.on_vad_frame(t_ms, is_speech=not in_pause, frame_duration_ms=32, tts=self.tts)
+
+        delivered_a = self.policy.delivered_events
+        reasons_a = [e.reason_code for e in delivered_a]
+        self.assertIn("fluency_long_pause", reasons_a)
+        self.assertIn("fluency_filler_spike", reasons_a)
+        max_share_a = max(reasons_a.count(r) for r in set(reasons_a)) / len(reasons_a)
+        self.assertLessEqual(max_share_a, 0.60, msg=f"Reasons dominated: {reasons_a}")
+
+        # Scenario B: Simultaneous filler failure + steadiness failure over 35 s with periodic phrase gaps.
+        self.policy.reset()
+        gap_windows = [(4200, 4700), (12200, 12700), (24200, 24700), (33200, 33700)]
+        last_dsp_tick_ms = -250
+        for t_ms in range(0, 35000, 32):
+            in_gap = any(gs <= t_ms < ge for gs, ge in gap_windows)
+            feats = _make_acoustic(t_ms, is_speech=not in_gap, rms_drop_db=11.5, pitch_std_semitones=6.4)
+            if t_ms > 0 and (t_ms - last_dsp_tick_ms) >= 250:
+                last_dsp_tick_ms = t_ms
+                self.policy.on_dsp_tick(t_ms, feats)
+            if t_ms > 0 and t_ms % 2000 == 0:
+                m = self.analyzer.evaluate(
+                    t_ms=t_ms,
+                    acoustic=feats,
+                    transcript=_make_transcript(t_ms, word_count=20, filler_count=4),
+                )
+                self.policy.on_hop(m)
+            self.policy.on_vad_frame(t_ms, is_speech=not in_gap, frame_duration_ms=32, tts=self.tts)
+
+        delivered_b = self.policy.delivered_events
+        dims_b = [e.dimension for e in delivered_b]
+        self.assertIn("fluency", dims_b)
+        self.assertIn("steadiness", dims_b)
+        reasons_b = [e.reason_code for e in delivered_b]
+        max_share_b = max(reasons_b.count(r) for r in set(reasons_b)) / len(reasons_b)
+        self.assertLessEqual(max_share_b, 0.60, msg=f"Reasons dominated: {reasons_b}")
+
     def test_natural_gap_gate_ttl_expiry_and_echo_gate_tail_guard(self) -> None:
-        self.policy.on_hop(self._fast_metrics(6000))
-        pending = self.policy.on_hop(self._fast_metrics(8000))
+        # Use non-pace cue (clarity) to verify 8,000 ms TTL silent expiry when user speaks nonstop.
+        low_clarity = self.analyzer.evaluate(
+            t_ms=8000,
+            acoustic=_make_acoustic(8000),
+            transcript=_make_transcript(8000, word_count=20, mean_word_confidence=0.35),
+        )
+        pending = self.policy.on_hop(low_clarity)
         self.assertIsNotNone(pending)
 
-        # Continuous speech for > 8,000 ms expires the cue silently without starting cooldown
+        # Continuous speech for > 8,000 ms expires the clarity cue silently without starting cooldown
         for t in range(8032, 16200, 32):
             self.assertIsNone(self.policy.on_vad_frame(t, is_speech=True, tts=self.tts))
         self.assertEqual(len(self.policy.expired_events), 1)
         self.assertIsNone(self.policy.pending_event)
         self.assertEqual(len(self.tts.spoken_cues), 0)
 
-        # Since expired cue never triggered cooldown, next failing hop re-arms cleanly
-        rearmed = self.policy.on_hop(self._fast_metrics(18000))
-        self.assertIsNotNone(rearmed)
-
-        # Wait for >= 350 ms continuous silence (11 * 32 ms = 352 ms)
+        # Rapid pace_too_fast uses 4,000 ms soft override during nonstop speech so pace alerts aren't lost.
+        pace_pending = self.policy.on_hop(self._extreme_fast_metrics(18000))
+        self.assertIsNotNone(pace_pending)
         delivered = None
-        for i in range(12):
-            res = self.policy.on_vad_frame(18032 + i * 32, is_speech=False, tts=self.tts)
+        for t in range(18032, 22200, 32):
+            res = self.policy.on_vad_frame(t, is_speech=True, tts=self.tts)
             if res is not None:
                 delivered = res
                 break
         self.assertIsNotNone(delivered)
         assert delivered is not None and delivered.spoken_at_ms is not None
+        self.assertEqual(delivered.reason_code, "pace_too_fast")
         start_ms, end_ms, _ = self.tts.spoken_cues[-1]
 
         # Echo gate muted during playback and for full 400 ms tail guard after end_ms

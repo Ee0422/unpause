@@ -14,7 +14,7 @@
    - Local zero-cost DSP: Voice Activity Detection (VAD), RMS loudness (`dBFS`), pause timing (`ms`), and within-window relative vocal pitch (`semitones`, normalized against the current rolling window median F0—never raw Hz).
    - Local English-only chunked Speech-to-Text (`faster-whisper`, `language="en"`) configured to preserve fillers and repetitions, paired with a contextual `"so"` filter and exact word-repetition detector.
 2. **Stage 2 — Real-Time Data Analysis** (`audio/analyzer/`):
-   - Time-aligns acoustic telemetry and transcript tokens over a `10,000 ms` (`10.0 s`) rolling window evaluated every `2,000 ms` (`2.0 s`).
+   - Time-aligns acoustic telemetry and transcript tokens over an `8,000 ms` (`8.0 s`) rolling window evaluated every `2,000 ms` (`2.0 s`) on CPU (`1,000 ms` when CUDA Tier is active), supplemented by a `250 ms` Fast-Path DSP check for immediate pause and steadiness alerts.
    - Evaluates **4 objective, research-backed English dimensions** (`pace`, `fluency`, `steadiness`, `clarity`) and computes a display-only `0–100` `SessionScore`.
 3. **Stage 3 — Real-Time Data Feedback** (`audio/feedback/`):
    - Applies anti-nag persistence, per-dimension cooldowns, global cooldowns, and priority arbitration so spoken coaching triggers **only** on sustained or repeated drops below objective standards.
@@ -71,33 +71,33 @@ audio/schemas.py  (leaf typed contracts; zero sibling imports)
 | Stage | Sub-Component | Window / Frame | Hop / Stride | Compute Budget (CPU) | End-to-End Target |
 |---|---|---|---|---|---|
 | **1A: Acoustic DSP** | VAD (`silero-vad` ONNX or pure-NumPy energy+ZCR fallback; never source-compiled `webrtcvad`) | `32 ms` (`512` samples) | `32 ms` | `< 5 ms` / frame | **Telemetry `< 500 ms`** |
-| **1A: Acoustic DSP** | RMS Loudness (`dBFS`) | `32 ms` frame (`10,000 ms` rolling stats) | `32 ms` frame / `250 ms` telemetry emit | `< 2 ms` / frame | `< 500 ms` |
-| **1A: Acoustic DSP** | Pitch F0 (`semitones`) | `64 ms` (`1,024` samples), `[75, 400] Hz`, periodicity `>= 0.60`, 3-frame median filter | `32 ms` | `< 10 ms` / frame | `< 500 ms` |
-| **1B: English STT** | `faster-whisper` `tiny.en` (`int8`, `cpu`, `beam_size=1`, `language="en"`) | Up to `4,000 ms` active speech + `500 ms` left context overlap | `2,000 ms` (`2.0 s`) | `<= 800 ms` / hop (**RTF < 0.50**) | `<= 2,800 ms` post-speech |
-| **1B: Disfluency** | Verbatim prompt + contextual `"so"` + repetition detector | `10,000 ms` stitched word buffer | `2,000 ms` (`2.0 s`) | `< 5 ms` | Included in Stage 2 |
-| **2: Analysis** | Rolling 4-dimension evaluator + `SessionScore` | `10,000 ms` (`10.0 s`) rolling window | `2,000 ms` (`2.0 s`) | **`< 50 ms`** | `< 50 ms` after STT |
-| **3: Feedback** | Anti-nag + natural-gap gate + offline TTS (`piper-tts` ONNX / SAPI5 fallback) | 1-slot pending cue (`8,000 ms` max TTL) | Checked every `32 ms` VAD frame | Synthesis `~80–150 ms` | Speaks on first `>= 350 ms` gap |
+| **1A: Acoustic DSP** | RMS Loudness (`dBFS`) | `32 ms` frame (`8,000 ms` rolling stats) | `32 ms` frame / `250 ms` fast-path DSP tick | `< 2 ms` / frame | `< 500 ms` |
+| **1A: Acoustic DSP** | Pitch F0 (`semitones`) | `64 ms` (`1,024` samples), `[75, 400] Hz`, periodicity `>= 0.75`, 3-frame median filter | `32 ms` / `250 ms` fast-path DSP tick | `< 10 ms` / frame | `< 500 ms` |
+| **1B: English STT** | `faster-whisper` (`tiny.en` `int8` CPU default; optional `small.en` `float16` CUDA) | Up to `4,000 ms` active speech + `1,500 ms` left context overlap | `2,000 ms` CPU (`1,000 ms` CUDA) | `<= 800 ms` / hop (**RTF < 0.50**) | `<= 2,800 ms` post-speech |
+| **1B: Disfluency** | Hesitation prompt + contextual `"so"` + repetition detector + loop guard | `8,000 ms` stitched word buffer | `2,000 ms` CPU (`1,000 ms` CUDA) | `< 5 ms` | Included in Stage 2 |
+| **2: Analysis** | Rolling 4-dimension evaluator + `SessionScore` | `8,000 ms` (`8.0 s`) rolling window | `2,000 ms` STT hop + `250 ms` DSP tick | **`< 50 ms`** | `< 50 ms` after STT |
+| **3: Feedback** | Anti-nag + rotation + natural-gap gate + offline TTS (persistent SAPI5 / Piper) | 1-slot pending cue (`8,000 ms` max TTL) | Checked every `32 ms` VAD frame | `< 50 ms` warm SAPI5 dispatch | Speaks on gap (micro-gap `150 ms` / `4 s` override for `pace_too_fast`) |
 
-### 3.3 `faster-whisper` Streaming & Anti-Stripping Configuration
-To counter Whisper's default removal of disfluencies and silence hallucinations on CPU:
-1. **Model & Runtime:** `WhisperModel("tiny.en", device="cpu", compute_type="int8", cpu_threads=4)` by default, configurable via `--whisper-model` (`tiny.en` or `base.en` for benchmarking against `recall >= 0.80` and `RTF < 0.50` on target CPU).
+### 3.3 `faster-whisper` Hardware Tiering, Streaming & Loop Guard
+To counter Whisper's default removal of disfluencies, silence hallucinations, and repetition loops:
+1. **CPU-First Hardware Tiering (`--device {auto,cpu,cuda}`, default `auto`):**
+   - **Universal CPU Tier (default & fallback):** `WhisperModel("tiny.en", device="cpu", compute_type="int8", cpu_threads=min(8, physical_cores))`, `hop_ms=2000`. All acceptance gates (6/6 Alert Matrix, TTFA ceilings, Cue Diversity, 0/0 FP, and `RTF < 0.50`) MUST pass on `--device cpu`.
+   - **Optional CUDA Tier (auto-enabled only if CUDA + `cublas64_12.dll` pass a 1 s smoke check):** `WhisperModel("small.en", device="cuda", compute_type="float16")`, `hop_ms=1000`. If CUDA/cuBLAS is unavailable or fails the smoke check, logs one concise warning and falls back cleanly to the Universal CPU Tier.
 2. **Decoding Flags:**
-   - `language="en"`
-   - `beam_size=1`
-   - `word_timestamps=True`
-   - `condition_on_previous_text=False` (prevents repetitive hallucination loops across chunks)
+   - `language="en"`, `beam_size=1`, `word_timestamps=True`, `temperature=0.0`
+   - `condition_on_previous_text=False`, `repetition_penalty=1.02`, `no_repeat_ngram_size=3` for `small.en`+ (`0` for `tiny.en`, avoiding forced alternate outro hallucinations), plus a universal post-decode consecutive-identical-token cap (`< 3` identical consecutive tokens, preserving 2-word stutters like `"the the"` while eliminating `"um, um, um..."` loops)
    - `vad_filter=False` (upstream Stage 1A VAD gates silence so short vocalized fillers like `"um"` / `"uh"` are never clipped inside Whisper, while pure-silence hops bypass Whisper completely)
-   - `no_speech_threshold=0.6`, `log_prob_threshold=-1.0`, `compression_ratio_threshold=2.4`
-3. **Verbatim `initial_prompt`:**
+   - `no_speech_threshold=0.75`, `log_prob_threshold=-1.5`, `compression_ratio_threshold=2.4`
+3. **Minimal Hesitation `initial_prompt`:**
    ```text
-   Umm, uh, let me think, like, er, ah, so, you know, I mean, basically, well...
+   Um, uh, er, ah, hmm.
    ```
-4. **Silence Skip Guarantee:** If Stage 1A VAD records `0` voiced frames in the new `2,000 ms` hop (and no active utterance ended within the last `500 ms`), Stage 1B does **not** invoke Whisper—emitting an empty hop (`0` hallucinated words, `0 ms` Whisper CPU).
-5. **Overlap Stitching:** Each inference runs over `[max(0, t_now - 4500), t_now]` (or active-speech slice up to `4,500 ms`), and words with midpoint `(start_ms + end_ms) / 2` inside the new `[t_prev_commit, t_now]` region replace/append cleanly without duplicate boundary tokens.
+4. **Silence Skip Guarantee:** If Stage 1A VAD records `0` voiced frames in the new hop, Stage 1B does **not** invoke Whisper—emitting an empty hop (`0` hallucinated words, `0 ms` Whisper CPU). Also re-anchors slice timestamps whenever echo-gate TTS mute skips exceed `500 ms`.
+5. **Overlap Stitching:** Each inference runs over up to `5,500 ms` (`4,000 ms` chunk + `1,500 ms` left overlap), clamping timestamps strictly inside `[slice_start_ms, slice_end_ms]` and resolving seam overlaps by keeping higher-probability tokens.
 
 ### 3.4 Minimum Active-Speech Gate for Scoring & Alerting
 To avoid noisy ratios on nearly empty windows (e.g., session start `< 4 s` or long silence), Stage 2 sets `has_sufficient_speech = True` **only when all** hold:
-- `effective_window_ms >= 4,000` (where `effective_window_ms = min(window_ms, t_now_ms - first_speech_ms)` once speech begins, clamped to `[0, 10_000]`)
+- `ungated_window_ms >= 4,000` (where `effective_window_ms = min(window_ms, t_now_ms - first_speech_ms)` once speech begins, and `ungated_window_ms = effective_window_ms - gated_tts_ms` excludes frames muted by `HalfDuplexEchoGate` so TTS playback never artificially depresses WPM)
 - `voiced_ratio >= 0.30` (fraction of `32 ms` frames with `is_speech == True` inside `effective_window_ms`)
 - `word_count >= 5` (required for `pace`, `fluency` rate checks, and `clarity`)
 - `voiced_frame_count >= 40` (`>= 1.28 s` of voiced speech inside the 10 s window, required for `steadiness` F0/RMS variance)
@@ -124,8 +124,8 @@ $$\text{SessionScore}_{0..100} = 0.30 \cdot S_{\text{fluency}} + 0.25 \cdot S_{\
 ### 5.1 Pace Control (`pace`)
 *Research basis: Conversational & presentation English averages ~130–160 WPM; intelligibility and listener comprehension degrade above ~180–190 WPM or below ~100–110 WPM (Tauroza & Allison, 1990; Goldman-Eisler, 1968; Yuan et al., 2006).*
 
-- **Metrics (over `effective_window_s = effective_window_ms / 1000.0`):**
-  $$\text{wpm} = \frac{\text{word\_count}}{\max(\text{effective\_window\_s}, 1.0)} \times 60$$
+- **Metrics (over `ungated_window_s = max(ungated_window_ms / 1000.0, 1.0)`):**
+  $$\text{wpm} = \frac{\text{word\_count}}{\text{ungated\_window\_s}} \times 60$$
   $$\text{articulation\_wpm} = \frac{\text{word\_count}}{\max(\text{voiced\_speech\_s}, 0.5)} \times 60$$
   where `voiced_speech_s` sums only non-pause speech intervals (excluding VAD silences `>= 250 ms`).
 - **Bands:**
@@ -156,10 +156,10 @@ $$\text{SessionScore}_{0..100} = 0.30 \cdot S_{\text{fluency}} + 0.25 \cdot S_{\
     - Consecutive identical normalized token (`norm(w[i]) == norm(w[i-1])`, gap `<= 1,500 ms`, excluding emphatic/lexicalized pairs `{"bye", "ha", "no", "very"}`), **OR**
     - Immediate consecutive bigram repeat (`(w[i-2], w[i-1]) == (w[i], w[i+1])`, gap `<= 1,500 ms`).
 - **Pause Detection:**
-  - Pre-speech silence before the first spoken word of the session is **never** counted as a pause.
+  - Pre-speech silence before the first spoken word of the session (`_has_seen_speech == False`) is **never** counted as a pause or live stall.
   - **Unnatural pause:** continuous mid-speech VAD silence (`is_speech == False`) lasting `>= 1,200 ms` (exported to `outputs/audio_features.json` as `type="long_pause"`, `value=duration_ms`).
   - **Severe pause:** `>= 1,500 ms`.
-  - **Severe stall:** `>= 2,500 ms`.
+  - **Severe stall:** `>= 3,000 ms`.
 - **Metrics (over `10.0 s` window):**
   $$\text{fillers\_per\_min} = \frac{\text{filler\_count}}{\max(\text{effective\_window\_s}, 1.0)} \times 60, \qquad \text{filler\_ratio} = \frac{\text{filler\_count}}{\max(\text{word\_count}, 1)}$$
 - **Fail Conditions (any triggers a failing Fluency hop):**
@@ -170,20 +170,20 @@ $$\text{SessionScore}_{0..100} = 0.30 \cdot S_{\text{fluency}} + 0.25 \cdot S_{\
   $$S_{\text{fluency}} = \operatorname{clip}\!\left(100 - 400 \cdot \text{filler\_ratio} - 15 \cdot \text{repetition\_count} - 25 \cdot \max\!\left(0,\, \frac{\text{longest\_pause\_ms} - 1000}{1000}\right) - 10 \cdot \text{unnatural\_pause\_count},\; 0,\; 100\right)$$
 
 ### 5.3 Vocal Steadiness (`steadiness`)
-*Research basis: Converting F0 to semitones relative to the speaker's local median normalizes out biological pitch differences between male (~85–155 Hz) and female (~165–255 Hz) voices. Healthy conversational English F0 standard deviation is ~1.5–4.0 semitones, whereas erratic vocal stress/cracking exceeds ~5.5 semitones or ~12 semitones p90–p10 span; sustained trailing loudness drops >= 8–9 dB indicate vocal fade-out (Traunmüller & Eriksson, 1995; Hincks, 2005; Rosenberg & Hirschberg, 2009).*
+*Research basis: Converting F0 to semitones relative to the speaker's local median normalizes out biological pitch differences between male (~85–155 Hz) and female (~165–255 Hz) voices. Healthy conversational English F0 standard deviation is ~1.5–4.0 semitones (up to ~5.5 st in expressive narration), whereas erratic vocal stress/cracking exceeds `5.8` semitones or `13.8` semitones p90–p10 span; sustained trailing loudness drops `>= 9.0 dB` over `>= 1.6 s` indicate vocal fade-out (Traunmüller & Eriksson, 1995; Hincks, 2005; Rosenberg & Hirschberg, 2009).*
 
 - **Within-Window Pitch Normalization (No Warm-Up Required):**
-  For all valid voiced frames (`is_speech == True`, `75.0 <= f_hz <= 400.0`, `periodicity >= 0.60`) inside the current `10.0 s` window, compute the rolling window median $f_{\text{med}} = \operatorname{median}(\{f_i\})$ and transform every voiced frame into relative semitones:
+  For all valid voiced frames (`is_speech == True`, `75.0 <= f_hz <= 400.0`, `periodicity >= 0.75`) inside the current `8.0 s` window, compute the rolling window median $f_{\text{med}} = \operatorname{median}(\{f_i\})$ and transform every voiced frame into relative semitones:
   $$\Delta s_i = 12 \cdot \log_2\!\left(\frac{f_i}{f_{\text{med}}}\right)$$
 - **Metrics:**
-  - `pitch_std_semitones`: standard deviation of $\{\Delta s_i\}$ across voiced frames in the `10.0 s` window.
-  - `pitch_range_p90_p10_semitones`: $P_{90}(\Delta s) - P_{10}(\Delta s)$ in the `10.0 s` window.
+  - `pitch_std_semitones`: standard deviation of $\{\Delta s_i\}$ across voiced frames in the `8.0 s` window.
+  - `pitch_range_p90_p10_semitones`: $P_{90}(\Delta s) - P_{10}(\Delta s)$ in the `8.0 s` window.
   - `rms_dbfs`: per-frame loudness $20 \cdot \log_{10}(\max(\text{rms}, 10^{-6}))$, clipped to `[-120.0, 0.0]`.
-  - `rms_mean_dbfs` and `rms_std_dbfs`: mean and std dev across voiced frames in the `10.0 s` window.
-  - `rms_drop_db`: maximum positive drop $\max_j \left(\operatorname{median}(\text{rms\_dbfs}_{\text{win}}) - \operatorname{mean}(\text{rms\_dbfs}_{j..j+k})\right)$ over any contiguous voiced sub-span `>= 300 ms` (`>= 10` voiced frames) inside the `10.0 s` window.
+  - `rms_mean_dbfs`: mean across voiced frames in the `8.0 s` window; `rms_std_dbfs`: std dev of 16-frame (`~512 ms`) smoothed voiced RMS blocks so brief consonant-vs-vowel contrast does not inflate steadiness variance.
+  - `rms_drop_db`: maximum sustained drop $\max_j \left(\operatorname{median}(\text{rms\_dbfs}_{\text{win}}) - \operatorname{mean}(\text{voiced\_rms}_{j..j+49})\right)$ comparing the rolling median voiced level against any contiguous 50-voiced-frame (`~1,600 ms`) sub-span inside the `8,000 ms` window (requires `>= 50` voiced frames) so brief `~0.5–0.6 s` expressive dips are ignored.
 - **Thresholds:**
-  - **Optimal:** `1.2 <= pitch_std_semitones <= 4.5`, `pitch_range_p90_p10_semitones <= 10.0`, `rms_std_dbfs <= 5.5 dB`, `rms_drop_db < 7.0 dB`
-  - **Fail — Pitch Instability (`steadiness_pitch_erratic`):** `pitch_std_semitones > 5.5` **OR** `pitch_range_p90_p10_semitones > 12.0`
+  - **Optimal:** `1.2 <= pitch_std_semitones <= 4.5`, `pitch_range_p90_p10_semitones <= 11.0`, `rms_std_dbfs <= 5.5 dB`, `rms_drop_db < 7.0 dB`
+  - **Fail — Pitch Instability (`steadiness_pitch_erratic`):** `pitch_std_semitones > 5.8` **OR** `pitch_range_p90_p10_semitones > 13.8`
   - **Fail — Loudness Instability / Fade (`steadiness_volume_drop`):** `rms_std_dbfs > 7.5 dB` **OR** `rms_drop_db >= 9.0 dB`
   - *(Extreme monotone `< 0.7 semitones` penalizes display `S_steadiness` only and does **not** trigger real-time TTS interruption, preventing false alarms on calm flat speakers.)*
 - **Display Sub-Score (`0–100`):**
@@ -207,27 +207,32 @@ $$\text{SessionScore}_{0..100} = 0.30 \cdot S_{\text{fluency}} + 0.25 \cdot S_{\
 
 ---
 
-## 6. Anti-Nag Rules, Cooldowns, Priority & TTS Echo Policy
+## 6. Anti-Nag Rules, Anti-Starvation Rotation, Fast-Path DSP & TTS Echo Policy
 
-### 6.1 Continuous Rolling-Window Persistence (`pace`, `steadiness`, `clarity`, `fluency` fillers/repetitions)
-A single isolated failing `2.0 s` hop **never** triggers TTS. A dimension enters `trigger_eligible = True` only when:
-- **Sustained drop:** **2 consecutive failing hops** (`>= 4.0 s` continuous duration), **OR**
-- **Repeated drops:** **3 failing hops within any `30,000 ms` (`30.0 s`) rolling history** (even if non-consecutive).
+### 6.1 Severity-Tiered Rolling Persistence & `250 ms` Fast-Path DSP
+- **Mild breach (`pace`, `steadiness`, `clarity`, `fluency` fillers/repetitions):** triggers after **2 consecutive failing hops** (`~4.0 s`) OR **3 failing hops within `30,000 ms`**; pure-DSP mild steadiness breaches (`rms_drop_db >= 9.0`, `rms_std_dbfs > 7.5`, `pitch_std_semitones > 5.5`, `pitch_range_p90_p10_semitones > 12.0`) also trigger on the `250 ms` fast-path tick once continuously sustained for `>= 1,800 ms`.
+- **Extreme breach (Option E fast trigger):** fires after **1 hop** (or immediately on the `250 ms` fast-path DSP tick) when severity clearly crosses extreme thresholds:
+  - `pace`: `wpm >= 195.0` or `articulation_wpm >= 240.0`
+  - `fluency_filler`: (`fillers_per_min >= 20.0` and `filler_ratio >= 0.12`) or `repetition_count >= 3`
+  - `steadiness`: `rms_drop_db >= 11.0` or `pitch_range_p90_p10_semitones >= 14.5` or `pitch_std_semitones >= 6.8`
+  - `clarity`: `clarity_index < 0.50` or `mean_word_confidence < 0.40`
 
 ### 6.2 Discrete Pause Persistence (`fluency_long_pause`)
-Because a single `1.6 s` pause remains inside the `10.0 s` sliding window for up to 5 hops, discrete pauses use event-count persistence rather than raw window persistence:
-- Trigger `fluency_long_pause` **only** when **>= 2 distinct pauses `>= 1,500 ms` occur within `30,000 ms`**, **OR** **1 severe stall `>= 2,500 ms`** occurs.
+Evaluated on both the `250 ms` fast-path DSP tick and `2.0 s` hops once prior speech exists in the session (`_has_seen_speech == True`):
+- Trigger `fluency_long_pause` when **`>= 2` pauses `>= 1,500 ms` occur within `30,000 ms`** (including immediately while a 2nd active pause crosses `1,500 ms`), **OR** **1 severe stall `>= 3,000 ms`** occurs.
 
-### 6.3 Cooldowns & Multi-Dimension Priority
-- **Per-dimension cooldown:** `20,000 ms` (`20.0 s`) after a `FeedbackEvent` is emitted for that dimension.
-- **Global TTS cooldown:** `10,000 ms` (`10.0 s`) after **any** TTS utterance finishes (`tts_end_ms`), preventing back-to-back coaching overload.
-- **Priority arbitration (max 1 cue emitted per `2.0 s` hop):**  
-  $$\mathbf{1.\; fluency} \;>\; \mathbf{2.\; pace} \;>\; \mathbf{3.\; steadiness} \;>\; \mathbf{4.\; clarity}$$
+### 6.3 Split Cooldowns & Least-Recently-Coached Rotation
+- **Split cooldown buckets:**
+  - `fluency_long_pause` (`fluency_pause`): `25,000 ms` cooldown (pauses can never starve fillers)
+  - `fluency_filler_spike` / `fluency_repetition_burst` (`fluency_filler`): `15,000 ms` cooldown
+  - `pace`, `steadiness`, `clarity`: `20,000 ms` per-dimension cooldown
+- **Global TTS cooldown:** `6,000 ms` (`6.0 s`) after any TTS utterance finishes (`tts_end_ms`).
+- **Least-recently-coached rotation:** Critical stalls (`>= 3,000 ms`) take top priority when off pause cooldown; otherwise, among all currently eligible off-cooldown buckets, the policy picks the bucket coached least recently (tie-breaking on initial `-1` state via `fluency_pause > fluency_filler > pace > steadiness > clarity`) so two simultaneous failing dimensions rotate fairly instead of starving.
 
 ### 6.4 Concise Coaching Cue Templates (4–7 Words)
 | Reason Code | Dimension | Severity | Spoken TTS Cue |
 |---|---|---|---|
-| `fluency_long_pause` | `fluency` | `warning` / `critical` (`>=2.5s`) | `"Keep going. What happened next?"` |
+| `fluency_long_pause` | `fluency` | `warning` / `critical` (`>=3.0s`) | `"Keep going. What happened next?"` |
 | `fluency_filler_spike` | `fluency` | `warning` | `"Drop the fillers. Pause silently instead."` |
 | `fluency_repetition_burst` | `fluency` | `warning` | `"Say it once, then move on."` |
 | `pace_too_fast` | `pace` | `warning` | `"Slow down. Let each point land."` |
@@ -236,13 +241,9 @@ Because a single `1.6 s` pause remains inside the `10.0 s` sliding window for up
 | `steadiness_pitch_erratic` | `steadiness` | `warning` | `"Steady your voice."` |
 | `clarity_low` | `clarity` | `warning` | `"Say each key word clearly."` |
 
-### 6.5 Natural-Gap Delivery & Half-Duplex Echo Isolation
-1. **Natural-Gap Gate:** When a `FeedbackEvent` fires, it enters a 1-slot pending queue (`max_ttl_ms = 8,000`). TTS starts playback only once Stage 1A VAD observes `>= 350 ms` continuous silence. If the user speaks continuously for `> 8,000 ms`, the pending cue expires silently rather than interrupting mid-sentence or delivering stale advice.
-2. **Non-Blocking Threading:** Synthesis and playback run on a dedicated daemon worker thread so `capture` and `features` frames never block.
-3. **Half-Duplex Mic Gate + `400 ms` Tail Guard:** For `[tts_start_ms, tts_end_ms + 400 ms]`, incoming `AudioFrame` instances are tagged `is_gated_tts=True` and discarded from VAD pause timers, RMS/F0 windows, and Whisper buffers—eliminating speaker-to-mic echo loops.
-4. **Swappable Offline Windows TTS Backend:**
-   - **Primary recommended backend:** `piper-tts` (`onnxruntime` CPU, e.g., `en_US-lessac-low`, zero API key, ~80–150 ms synthesis, outputs raw PCM so exact playback end timestamps are known deterministically).
-   - **Zero-download fallback backend:** Windows SAPI5 via `pyttsx3` / `System.Speech.Synthesis` behind the same `TTSBackend` protocol (`speak(text: str) -> tuple[int, int]`, `stop() -> None`).
+### 6.5 Natural-Gap Delivery, Persistent SAPI5 Worker & Half-Duplex Echo Isolation
+1. **Natural-Gap Gate & Rapid-Pace Override:** When a `FeedbackEvent` fires, it enters a 1-slot pending queue (`max_ttl_ms = 8,000`). Normal cues speak once VAD observes `>= 350 ms` continuous silence; if pending `pace_too_fast` waits `>= 3,500 ms` during nonstop rapid speech, a `>= 150 ms` micro-gap or `>= 4,000 ms` soft override delivers it instead of silently expiring at TTL.
+2. **Persistent Worker & Echo Gate:** `WindowsSapiTTSBackend` keeps one persistent PowerShell `SpeechSynthesizer` stdin/stdout process warm (`< 50 ms` steady-state dispatch, auto-respawn on crash/`10 s` timeout), paired with `HalfDuplexEchoGate` (`400 ms` tail guard + `12,000 ms` auto-recovery watchdog).
 
 ### 6.6 `outputs/audio_features.json` Compatibility Contract
 Every significant acoustic/fluency event emitted by `audio/feedback/` is also appendable as an `AudioFeatureExport` list matching `ai/fusion.py`:
@@ -272,7 +273,8 @@ python -m audio.eval.run_eval \
 | `--manifest` | `audio/eval/fixtures/manifest.template.json` | Fixture manifest with ground-truth timestamps, WPM, fillers, pauses, and alert expectations |
 | `--fixtures-dir` | `audio/eval/fixtures` | Directory resolving relative `.wav` filenames |
 | `--output` | `outputs/audio_eval_report.json` | JSON report with per-fixture metrics and pass/fail gate checks |
-| `--whisper-model` | `tiny.en` | `faster-whisper` English model (`tiny.en` or `base.en`) |
+| `--whisper-model` | `None` (`tiny.en` CPU / `small.en` CUDA) | `faster-whisper` English model override |
+| `--device` | `auto` | Compute device tiering (`auto`, `cpu`, or `cuda`) |
 | `--vad-backend` | `auto` | VAD backend (`auto`, `silero`, or `energy`) |
 | `--max-rtf` | `0.50` | Hard CPU Real-Time Factor ceiling (`wall_compute_s / audio_duration_s`) |
 | `--fail-fast` | `False` | Abort immediately on first fixture gate failure |
@@ -293,3 +295,5 @@ python -m audio.eval.run_eval \
 | Pause Start/Duration Error (`long_pauses`) | `<= 250 ms` tolerance |
 | `baseline_steady.wav` False-Positive Alerts | `0` alerts |
 | `silence_noise.wav` False-Positive Alerts & Whisper Hallucinations | `0` alerts and `0` transcribed words |
+| Time-to-First-Alert (`ttfa_spoken_ms`) Ceilings | `long_pauses <= 2,000 ms`, `unsteady_voice <= 10,500 ms`, `filler_heavy <= 12,000 ms`, `rushed_pace <= 12,500 ms` |
+| Dual-Fault Cue Diversity | Both failing dimensions receive `>= 1` cue; no cue `> 60%` of delivered alerts |

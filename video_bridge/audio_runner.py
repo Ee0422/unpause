@@ -22,7 +22,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-DEFAULT_WEB_WHISPER_MODEL = (os.getenv("UNPAUSE_WHISPER_MODEL") or "base.en").strip() or "base.en"
+DEFAULT_WEB_WHISPER_MODEL = (os.getenv("UNPAUSE_WHISPER_MODEL") or "tiny.en").strip() or "tiny.en"
 
 try:
     from audio.analyzer.scorer import compute_session_score
@@ -33,6 +33,7 @@ try:
         ChunkedEnglishSTT,
         DEFAULT_WHISPER_MODEL,
         VERBATIM_INITIAL_PROMPT,
+        default_cpu_threads,
         merge_repetition_sightings,
     )
     from audio.feedback.echo_gate import HalfDuplexEchoGate
@@ -47,6 +48,9 @@ except Exception as exc:  # pragma: no cover - surfaced via is_available()
     VERBATIM_INITIAL_PROMPT = "Um, uh, ehm, er, ah, hmm."
     merge_repetition_sightings = None  # type: ignore[assignment]
     CoachingPolicy = object  # type: ignore[assignment,misc]
+
+    def default_cpu_threads() -> int:
+        return 4
 
 from tts_engine import DEFAULT_VOICE_ID, get_tts_engine  # noqa: E402
 
@@ -74,6 +78,7 @@ class _ConfigurableCoachingPolicy(CoachingPolicy):
             )
 
         if is_speech:
+            self._has_seen_speech = True
             self._continuous_silence_ms = 0
         else:
             self._continuous_silence_ms += int(frame_duration_ms)
@@ -187,7 +192,7 @@ def _get_shared_whisper_model(model_size: str) -> _LockedWhisperModel | None:
         try:
             from faster_whisper import WhisperModel
 
-            raw = WhisperModel(key, device="cpu", compute_type="int8", cpu_threads=4)
+            raw = WhisperModel(key, device="cpu", compute_type="int8", cpu_threads=default_cpu_threads())
             wrapped = _LockedWhisperModel(raw)
             _SHARED_WHISPER_MODELS[key] = wrapped
             return wrapped

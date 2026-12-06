@@ -8,9 +8,18 @@ from typing import Sequence
 
 from audio.features.vad import PauseInterval
 from audio.feedback.tts import TTSBackend
-from audio.schemas import DimensionMetrics, DimensionName, DisfluencyHit, FeedbackEvent, FeedbackSeverity
+from audio.schemas import AcousticFeatures, DimensionMetrics, DimensionName, DisfluencyHit, FeedbackEvent, FeedbackSeverity
 
 PRIORITY_ORDER: tuple[DimensionName, ...] = ("fluency", "pace", "steadiness", "clarity")
+COACH_BUCKETS: tuple[str, ...] = ("fluency_pause", "fluency_filler", "pace", "steadiness", "clarity")
+_BUCKET_TO_DIMENSION: dict[str, DimensionName] = {
+    "fluency_pause": "fluency",
+    "fluency_filler": "fluency",
+    "pace": "pace",
+    "steadiness": "steadiness",
+    "clarity": "clarity",
+}
+_BUCKET_TIE_RANK: dict[str, int] = {bucket: idx for idx, bucket in enumerate(COACH_BUCKETS)}
 
 CUE_TEMPLATES: dict[str, tuple[DimensionName, FeedbackSeverity, str]] = {
     "fluency_long_pause": ("fluency", "warning", "Keep going. What happened next?"),
@@ -34,7 +43,7 @@ def repetition_cue_text(hit_text: str) -> str:
 
 
 class CoachingPolicy:
-    """Anti-nag coaching trigger and natural-gap TTS delivery state machine."""
+    """Anti-nag coaching trigger, least-recently-coached rotation, and natural-gap delivery."""
 
     def __init__(
         self,
@@ -42,14 +51,20 @@ class CoachingPolicy:
         repeated_fail_count: int = 3,
         repeated_window_ms: int = 30000,
         pause_severe_ms: int = 1500,
-        pause_stall_ms: int = 2500,
+        pause_stall_ms: int = 3000,
         pause_repeat_count: int = 2,
         pause_window_ms: int = 30000,
         dimension_cooldown_ms: int = 20000,
-        global_cooldown_ms: int = 10000,
+        global_cooldown_ms: int = 6000,
         natural_gap_ms: int = 350,
         cue_ttl_ms: int = 8000,
         tail_guard_ms: int = 400,
+        pause_cooldown_ms: int = 25000,
+        filler_cooldown_ms: int = 15000,
+        pace_micro_gap_ms: int = 150,
+        pace_micro_gap_after_ms: int = 3500,
+        pace_soft_override_ms: int = 4000,
+        dsp_mild_sustain_ms: int = 1800,
         repetition_burst_count: int = 2,
         repetition_window_ms: int = 15000,
         repetition_cooldown_ms: int = 12000,
@@ -62,10 +77,16 @@ class CoachingPolicy:
         self.pause_repeat_count = int(pause_repeat_count)
         self.pause_window_ms = int(pause_window_ms)
         self.dimension_cooldown_ms = int(dimension_cooldown_ms)
+        self.pause_cooldown_ms = int(pause_cooldown_ms)
+        self.filler_cooldown_ms = int(filler_cooldown_ms)
         self.global_cooldown_ms = int(global_cooldown_ms)
         self.natural_gap_ms = int(natural_gap_ms)
         self.cue_ttl_ms = int(cue_ttl_ms)
         self.tail_guard_ms = int(tail_guard_ms)
+        self.pace_micro_gap_ms = int(pace_micro_gap_ms)
+        self.pace_micro_gap_after_ms = int(pace_micro_gap_after_ms)
+        self.pace_soft_override_ms = int(pace_soft_override_ms)
+        self.dsp_mild_sustain_ms = int(dsp_mild_sustain_ms)
         self.repetition_burst_count = int(repetition_burst_count)
         self.repetition_window_ms = int(repetition_window_ms)
         self.repetition_cooldown_ms = int(repetition_cooldown_ms)
@@ -76,11 +97,15 @@ class CoachingPolicy:
         self._fail_history: dict[DimensionName, deque[int]] = {d: deque() for d in PRIORITY_ORDER}
         self._severe_pauses: list[tuple[int, int]] = []  # (start_ms, duration_ms)
         self._seen_pause_starts: set[int] = set()
+        self._has_seen_speech = False
         # Repeated words are discrete events (like long pauses): (t_ms, text) of each new hit.
         self._repetitions: list[tuple[int, str]] = []
         self._seen_repetition_starts: set[int] = set()
         self._active_stall_triggered = False
-        self._dim_cooldown_until_ms: dict[DimensionName, int] = {d: 0 for d in PRIORITY_ORDER}
+        self._active_second_pause_triggered = False
+        self._dsp_steadiness_fail_since_ms: int | None = None
+        self._bucket_cooldown_until_ms: dict[str, int] = {b: 0 for b in COACH_BUCKETS}
+        self._last_coached_ms: dict[str, int] = {b: -1 for b in COACH_BUCKETS}
         self._global_cooldown_until_ms = 0
         self._pending: FeedbackEvent | None = None
         self._continuous_silence_ms = 0
@@ -104,7 +129,32 @@ class CoachingPolicy:
         self._event_seq += 1
         return f"audio-fb-{self._event_seq:04d}"
 
-    def _record_continuous_result(self, dim: DimensionName, t_ms: int, failed: bool) -> bool:
+    @staticmethod
+    def _is_extreme_breach(bucket: str, metrics: DimensionMetrics) -> bool:
+        if bucket == "pace":
+            return metrics.wpm >= 195.0 or metrics.articulation_wpm >= 240.0
+        if bucket == "fluency_filler":
+            return (
+                (metrics.fillers_per_min >= 20.0 and metrics.filler_ratio >= 0.12)
+                or metrics.repetition_count >= 3
+            )
+        if bucket == "steadiness":
+            return (
+                metrics.rms_drop_db >= 11.0
+                or metrics.pitch_range_p90_p10_semitones >= 14.5
+                or metrics.pitch_std_semitones >= 6.8
+            )
+        if bucket == "clarity":
+            return metrics.clarity_index < 0.50 or metrics.mean_word_confidence < 0.40
+        return False
+
+    def _record_continuous_result(
+        self,
+        dim: DimensionName,
+        t_ms: int,
+        failed: bool,
+        extreme_breach: bool = False,
+    ) -> bool:
         cutoff = t_ms - self.repeated_window_ms
         hist = self._fail_history[dim]
         while hist and hist[0] < cutoff:
@@ -115,29 +165,76 @@ class CoachingPolicy:
             hist.append(t_ms)
         else:
             self._consecutive[dim] = 0
+            return False
 
         return (
-            self._consecutive[dim] >= self.consecutive_fail_hops
+            extreme_breach
+            or self._consecutive[dim] >= self.consecutive_fail_hops
             or len(hist) >= self.repeated_fail_count
         )
 
-    def _select_reason(
+    def _update_pause_state(
         self,
-        dim: DimensionName,
-        metrics: DimensionMetrics,
-        pause_triggered: bool,
+        t_ms: int,
+        recent_pauses: Sequence[PauseInterval],
+        active_pause_ms: int,
+    ) -> tuple[bool, bool, int]:
+        """Update 30 s pause window and return `(pause_eligible, live_stall, max_pause_ms)`."""
+        if recent_pauses:
+            self._has_seen_speech = True
+
+        for p in recent_pauses:
+            if p.duration_ms >= self.pause_severe_ms and p.start_ms not in self._seen_pause_starts:
+                self._seen_pause_starts.add(p.start_ms)
+                self._severe_pauses.append((p.start_ms, p.duration_ms))
+
+        pause_cutoff = t_ms - self.pause_window_ms
+        self._severe_pauses = [(st, dur) for st, dur in self._severe_pauses if st >= pause_cutoff]
+
+        if active_pause_ms < self.pause_stall_ms:
+            self._active_stall_triggered = False
+        if active_pause_ms < self.pause_severe_ms:
+            self._active_second_pause_triggered = False
+
+        max_completed_pause_ms = max((dur for _, dur in self._severe_pauses), default=0)
+        max_pause_ms = max(max_completed_pause_ms, active_pause_ms)
+
+        completed_stall = max_completed_pause_ms >= self.pause_stall_ms
+        repeated_pauses = len(self._severe_pauses) >= self.pause_repeat_count
+        live_stall = (
+            self._has_seen_speech
+            and active_pause_ms >= self.pause_stall_ms
+            and not self._active_stall_triggered
+        )
+        active_second_pause = (
+            self._has_seen_speech
+            and len(self._severe_pauses) >= 1
+            and active_pause_ms >= self.pause_severe_ms
+            and not self._active_second_pause_triggered
+        )
+        pause_eligible = repeated_pauses or completed_stall or live_stall or active_second_pause
+        return pause_eligible, live_stall, max_pause_ms
+
+    def _select_reason_for_bucket(
+        self,
+        bucket: str,
+        *,
         max_severe_pause_ms: int,
+        metrics: DimensionMetrics | None = None,
+        acoustic: AcousticFeatures | None = None,
     ) -> tuple[str, FeedbackSeverity, str, float, float]:
-        if dim == "fluency":
-            if pause_triggered:
-                sev: FeedbackSeverity = "critical" if max_severe_pause_ms >= self.pause_stall_ms else "warning"
-                return (
-                    "fluency_long_pause",
-                    sev,
-                    "longest_pause_ms",
-                    float(max_severe_pause_ms),
-                    float(self.pause_severe_ms),
-                )
+        if bucket == "fluency_pause":
+            sev: FeedbackSeverity = "critical" if max_severe_pause_ms >= self.pause_stall_ms else "warning"
+            return (
+                "fluency_long_pause",
+                sev,
+                "longest_pause_ms",
+                float(max_severe_pause_ms),
+                float(self.pause_stall_ms if sev == "critical" else self.pause_severe_ms),
+            )
+
+        if bucket == "fluency_filler":
+            assert metrics is not None
             if metrics.repetition_count >= 2:
                 return (
                     "fluency_repetition_burst",
@@ -154,153 +251,88 @@ class CoachingPolicy:
                 12.0,
             )
 
-        if dim == "pace":
+        if bucket == "pace":
+            assert metrics is not None
             if metrics.wpm < 105.0:
                 return ("pace_too_slow", "warning", "wpm", float(metrics.wpm), 105.0)
             return ("pace_too_fast", "warning", "wpm", float(metrics.wpm), 180.0)
 
-        if dim == "steadiness":
-            if metrics.rms_drop_db >= 9.0 or metrics.rms_std_dbfs > 7.5:
-                if metrics.rms_drop_db >= 9.0:
-                    return ("steadiness_volume_drop", "warning", "rms_drop_db", float(metrics.rms_drop_db), 9.0)
-                return ("steadiness_volume_drop", "warning", "rms_std_dbfs", float(metrics.rms_std_dbfs), 7.5)
-            if metrics.pitch_range_p90_p10_semitones > 12.0:
-                return (
-                    "steadiness_pitch_erratic",
-                    "warning",
-                    "pitch_range_p90_p10_semitones",
-                    float(metrics.pitch_range_p90_p10_semitones),
-                    12.0,
-                )
-            return (
-                "steadiness_pitch_erratic",
-                "warning",
-                "pitch_std_semitones",
-                float(metrics.pitch_std_semitones),
-                5.5,
+        if bucket == "steadiness":
+            rms_drop = float(metrics.rms_drop_db if metrics is not None else acoustic.rms_drop_db)  # type: ignore[union-attr]
+            rms_std = float(metrics.rms_std_dbfs if metrics is not None else acoustic.rms_std_dbfs)  # type: ignore[union-attr]
+            pitch_rng = float(
+                metrics.pitch_range_p90_p10_semitones
+                if metrics is not None
+                else acoustic.pitch_range_p90_p10_semitones  # type: ignore[union-attr]
             )
+            pitch_std = float(
+                metrics.pitch_std_semitones if metrics is not None else acoustic.pitch_std_semitones  # type: ignore[union-attr]
+            )
+            if rms_drop >= 9.0 or rms_std > 7.5:
+                if rms_drop >= 9.0:
+                    return ("steadiness_volume_drop", "warning", "rms_drop_db", rms_drop, 9.0)
+                return ("steadiness_volume_drop", "warning", "rms_std_dbfs", rms_std, 7.5)
+            if pitch_rng > 13.8:
+                return ("steadiness_pitch_erratic", "warning", "pitch_range_p90_p10_semitones", pitch_rng, 13.8)
+            return ("steadiness_pitch_erratic", "warning", "pitch_std_semitones", pitch_std, 5.8)
 
-        return (
-            "clarity_low",
-            "warning",
-            "clarity_index",
-            float(metrics.clarity_index),
-            0.65,
-        )
+        assert metrics is not None
+        return ("clarity_low", "warning", "clarity_index", float(metrics.clarity_index), 0.65)
 
-    def on_hop(
+    def _choose_and_arm(
         self,
-        metrics: DimensionMetrics,
-        recent_pauses: Sequence[PauseInterval] = (),
-        active_pause_ms: int = 0,
-        repetitions: Sequence[DisfluencyHit] = (),
+        *,
+        t_ms: int,
+        eligible_buckets: list[str],
+        max_pause_ms: int,
+        live_stall: bool,
+        active_pause_ms: int,
+        metrics: DimensionMetrics | None = None,
+        acoustic: AcousticFeatures | None = None,
+        repetition_burst: bool = False,
     ) -> FeedbackEvent | None:
-        """Evaluate anti-nag persistence and cooldowns at a 2.0 s hop."""
-        t_ms = metrics.t_ms
+        if t_ms < self._global_cooldown_until_ms or not eligible_buckets:
+            return None
 
-        # Register newly transcribed repetitions ("we we", "and then and then").
-        for hit in repetitions:
-            if hit.kind == "repetition" and hit.t_ms not in self._seen_repetition_starts:
-                self._seen_repetition_starts.add(hit.t_ms)
-                self._repetitions.append((hit.t_ms, hit.text))
-        rep_cutoff = t_ms - self.repetition_window_ms
-        self._repetitions = [(st, txt) for st, txt in self._repetitions if st >= rep_cutoff]
-        # Fires straight away (no persistence, no minimum speech): a stutter like "we we we" is
-        # already two hits. A single natural "I, I think" does not interrupt.
-        repetition_burst = len(self._repetitions) >= self.repetition_burst_count
+        ready = [b for b in eligible_buckets if t_ms >= self._bucket_cooldown_until_ms[b]]
+        if not ready:
+            return None
 
-        # Expire stale pending cue if TTL elapsed before a gap occurred.
-        if self._pending is not None and (t_ms - self._pending.t_ms) > self.cue_ttl_ms:
-            self._expired_events.append(self._pending)
-            self._pending = None
-
-        # Register completed severe pauses (>= 1,500 ms) into the 30 s discrete-pause window.
-        for p in recent_pauses:
-            if p.duration_ms >= self.pause_severe_ms and p.start_ms not in self._seen_pause_starts:
-                self._seen_pause_starts.add(p.start_ms)
-                self._severe_pauses.append((p.start_ms, p.duration_ms))
-
-        pause_cutoff = t_ms - self.pause_window_ms
-        self._severe_pauses = [(st, dur) for st, dur in self._severe_pauses if st >= pause_cutoff]
-
-        if active_pause_ms < self.pause_stall_ms:
-            self._active_stall_triggered = False
-
-        max_completed_pause_ms = max((dur for _, dur in self._severe_pauses), default=0)
-        max_pause_ms = max(max_completed_pause_ms, active_pause_ms)
-
-        # Discrete pause rule: >= 2 pauses >= 1,500 ms in 30 s OR 1 stall >= 2,500 ms.
-        live_stall = active_pause_ms >= self.pause_stall_ms and not self._active_stall_triggered
-        completed_stall = max_completed_pause_ms >= self.pause_stall_ms
-        repeated_pauses = len(self._severe_pauses) >= self.pause_repeat_count
-        pause_eligible = repeated_pauses or completed_stall or live_stall
-
-        # Continuous non-pause fluency check (filler / repetition fails only).
-        if metrics.has_sufficient_speech:
-            non_pause_fluency_fail = (
-                (metrics.fillers_per_min >= 12.0 and metrics.filler_ratio >= 0.06)
-                or (metrics.repetition_count >= 2)
-                or (metrics.filler_ratio > 0 and not metrics.fluency_passed and metrics.longest_pause_ms < 1500 and metrics.unnatural_pause_count < 2)
-            )
-            fluency_cont_eligible = self._record_continuous_result("fluency", t_ms, non_pause_fluency_fail)
-            pace_eligible = self._record_continuous_result("pace", t_ms, not metrics.pace_passed)
-            steadiness_eligible = self._record_continuous_result("steadiness", t_ms, not metrics.steadiness_passed)
-            clarity_eligible = self._record_continuous_result("clarity", t_ms, not metrics.clarity_passed)
+        # Only critical >= 3,000 ms stalls override fair least-recently-coached rotation.
+        critical_stall = "fluency_pause" in ready and max_pause_ms >= self.pause_stall_ms
+        if critical_stall:
+            chosen_bucket = "fluency_pause"
         else:
-            fluency_cont_eligible = False
-            pace_eligible = False
-            steadiness_eligible = False
-            clarity_eligible = False
+            chosen_bucket = min(ready, key=lambda b: (self._last_coached_ms[b], _BUCKET_TIE_RANK[b]))
 
-        if t_ms < self._global_cooldown_until_ms:
-            return None
-
-        eligible_map: dict[DimensionName, bool] = {
-            "fluency": repetition_burst or pause_eligible or fluency_cont_eligible,
-            "pace": pace_eligible,
-            "steadiness": steadiness_eligible,
-            "clarity": clarity_eligible,
-        }
-
-        chosen_dim: DimensionName | None = None
-        for dim in PRIORITY_ORDER:
-            if not eligible_map[dim]:
-                continue
-            if t_ms < self._dim_cooldown_until_ms[dim]:
-                continue
-            chosen_dim = dim
-            break
-
-        if chosen_dim is None:
-            return None
-
-        # Do not overwrite an active higher-or-equal priority pending cue.
-        if self._pending is not None:
-            if PRIORITY_ORDER.index(self._pending.dimension) <= PRIORITY_ORDER.index(chosen_dim):
-                return None
-
-        if chosen_dim == "fluency" and repetition_burst:
-            reason_code, severity = "fluency_repetition_burst", "warning"
-            metric_name, metric_val, thresh_val = (
-                "repetition_count",
-                float(len(self._repetitions)),
-                float(self.repetition_burst_count),
-            )
+        chosen_dim = _BUCKET_TO_DIMENSION[chosen_bucket]
+        if chosen_bucket == "fluency_filler" and repetition_burst and self._repetitions:
+            reason_code = "fluency_repetition_burst"
+            severity: FeedbackSeverity = "warning"
+            metric_name = "repetition_count"
+            metric_val = float(len(self._repetitions))
+            thresh_val = float(self.repetition_burst_count)
             cue_text = repetition_cue_text(self._repetitions[-1][1])
+            consec_count = max(1, len(self._repetitions))
         else:
-            reason_code, severity, metric_name, metric_val, thresh_val = self._select_reason(
-                dim=chosen_dim,
-                metrics=metrics,
-                pause_triggered=(chosen_dim == "fluency" and pause_eligible),
+            reason_code, severity, metric_name, metric_val, thresh_val = self._select_reason_for_bucket(
+                chosen_bucket,
                 max_severe_pause_ms=max_pause_ms,
+                metrics=metrics,
+                acoustic=acoustic,
             )
             _, _, cue_text = CUE_TEMPLATES[reason_code]
+            if chosen_bucket == "fluency_pause":
+                consec_count = max(1, len(self._severe_pauses))
+            else:
+                consec_count = max(1, self._consecutive[chosen_dim])
 
-        consec_count = max(1, self._consecutive[chosen_dim])
-        if chosen_dim == "fluency" and repetition_burst:
-            consec_count = max(1, len(self._repetitions))
-        elif chosen_dim == "fluency" and pause_eligible:
-            consec_count = max(1, len(self._severe_pauses))
+        # Keep an existing pending cue unless upgrading to a critical stall.
+        if self._pending is not None:
+            if self._pending.severity == "critical" or severity != "critical":
+                return None
+            if self._pending.reason_code == reason_code:
+                return None
 
         candidate = FeedbackEvent(
             event_id=self._next_event_id(),
@@ -319,8 +351,177 @@ class CoachingPolicy:
         )
         if live_stall:
             self._active_stall_triggered = True
+        if chosen_bucket == "fluency_pause" and active_pause_ms >= self.pause_severe_ms:
+            self._active_second_pause_triggered = True
         self._pending = candidate
         return candidate
+
+    def on_dsp_tick(
+        self,
+        t_ms: int,
+        acoustic: AcousticFeatures,
+        recent_pauses: Sequence[PauseInterval] = (),
+        voiced_rms_mean_dbfs: float | None = None,
+    ) -> FeedbackEvent | None:
+        """Evaluate 250 ms fast-path pure-DSP cues (`long_pause`, `rms_drop`, `pitch_erratic`)."""
+        del voiced_rms_mean_dbfs  # AcousticFeatures already carries rolling rms_drop_db & rms_std_dbfs.
+        if acoustic.is_speech or acoustic.voiced_frame_count >= 10:
+            self._has_seen_speech = True
+
+        if self._pending is not None and (t_ms - self._pending.t_ms) > self.cue_ttl_ms:
+            self._expired_events.append(self._pending)
+            self._pending = None
+
+        pause_eligible, live_stall, max_pause_ms = self._update_pause_state(
+            t_ms=t_ms,
+            recent_pauses=recent_pauses,
+            active_pause_ms=acoustic.active_pause_ms,
+        )
+
+        steadiness_fast_eligible = False
+        if (
+            self._has_seen_speech
+            and t_ms >= 4000
+            and acoustic.voiced_ratio >= 0.30
+            and acoustic.voiced_frame_count >= 40
+        ):
+            dsp_fail = (
+                acoustic.rms_drop_db >= 9.0
+                or acoustic.rms_std_dbfs > 7.5
+                or acoustic.pitch_std_semitones > 5.8
+                or acoustic.pitch_range_p90_p10_semitones > 13.8
+            )
+            if dsp_fail:
+                if self._dsp_steadiness_fail_since_ms is None:
+                    self._dsp_steadiness_fail_since_ms = t_ms
+                dsp_extreme = (
+                    acoustic.rms_drop_db >= 11.0
+                    or acoustic.pitch_range_p90_p10_semitones >= 14.5
+                    or acoustic.pitch_std_semitones >= 6.8
+                )
+                dsp_sustained = (t_ms - self._dsp_steadiness_fail_since_ms) >= self.dsp_mild_sustain_ms
+                steadiness_fast_eligible = dsp_extreme or dsp_sustained
+            else:
+                self._dsp_steadiness_fail_since_ms = None
+        else:
+            self._dsp_steadiness_fail_since_ms = None
+
+        eligible_buckets: list[str] = []
+        if pause_eligible:
+            eligible_buckets.append("fluency_pause")
+        if steadiness_fast_eligible:
+            eligible_buckets.append("steadiness")
+
+        return self._choose_and_arm(
+            t_ms=t_ms,
+            eligible_buckets=eligible_buckets,
+            max_pause_ms=max_pause_ms,
+            live_stall=live_stall,
+            active_pause_ms=acoustic.active_pause_ms,
+            acoustic=acoustic,
+        )
+
+    def on_hop(
+        self,
+        metrics: DimensionMetrics,
+        recent_pauses: Sequence[PauseInterval] = (),
+        active_pause_ms: int = 0,
+        repetitions: Sequence[DisfluencyHit] = (),
+    ) -> FeedbackEvent | None:
+        """Evaluate anti-nag persistence, severity tiers, and fair rotation on each hop."""
+        t_ms = metrics.t_ms
+
+        # Register newly transcribed repetitions ("we we", "and then and then").
+        for hit in repetitions:
+            if hit.kind == "repetition" and hit.t_ms not in self._seen_repetition_starts:
+                self._seen_repetition_starts.add(hit.t_ms)
+                self._repetitions.append((hit.t_ms, hit.text))
+        rep_cutoff = t_ms - self.repetition_window_ms
+        self._repetitions = [(st, txt) for st, txt in self._repetitions if st >= rep_cutoff]
+        # Fires straight away (no persistence, no minimum speech): a stutter like "we we we" is
+        # already two hits. A single natural "I, I think" does not interrupt.
+        repetition_burst = len(self._repetitions) >= self.repetition_burst_count
+
+        if metrics.has_sufficient_speech:
+            self._has_seen_speech = True
+
+        if self._pending is not None and (t_ms - self._pending.t_ms) > self.cue_ttl_ms:
+            self._expired_events.append(self._pending)
+            self._pending = None
+
+        pause_eligible, live_stall, max_pause_ms = self._update_pause_state(
+            t_ms=t_ms,
+            recent_pauses=recent_pauses,
+            active_pause_ms=active_pause_ms,
+        )
+
+        eligible_buckets: list[str] = []
+        if pause_eligible:
+            eligible_buckets.append("fluency_pause")
+        if repetition_burst:
+            eligible_buckets.append("fluency_filler")
+
+        if metrics.has_sufficient_speech:
+            non_pause_fluency_fail = (
+                (metrics.fillers_per_min >= 12.0 and metrics.filler_ratio >= 0.06)
+                or (metrics.repetition_count >= 2)
+                or (
+                    metrics.filler_ratio > 0
+                    and not metrics.fluency_passed
+                    and metrics.longest_pause_ms < 1500
+                    and metrics.unnatural_pause_count < 2
+                )
+            )
+            if self._record_continuous_result(
+                "fluency",
+                t_ms,
+                non_pause_fluency_fail,
+                extreme_breach=self._is_extreme_breach("fluency_filler", metrics),
+            ) and "fluency_filler" not in eligible_buckets:
+                eligible_buckets.append("fluency_filler")
+
+            if self._record_continuous_result(
+                "pace",
+                t_ms,
+                not metrics.pace_passed,
+                extreme_breach=self._is_extreme_breach("pace", metrics),
+            ):
+                eligible_buckets.append("pace")
+
+            if self._record_continuous_result(
+                "steadiness",
+                t_ms,
+                not metrics.steadiness_passed,
+                extreme_breach=self._is_extreme_breach("steadiness", metrics),
+            ):
+                eligible_buckets.append("steadiness")
+
+            if self._record_continuous_result(
+                "clarity",
+                t_ms,
+                not metrics.clarity_passed,
+                extreme_breach=self._is_extreme_breach("clarity", metrics),
+            ):
+                eligible_buckets.append("clarity")
+
+        return self._choose_and_arm(
+            t_ms=t_ms,
+            eligible_buckets=eligible_buckets,
+            max_pause_ms=max_pause_ms,
+            live_stall=live_stall,
+            active_pause_ms=active_pause_ms,
+            metrics=metrics,
+            repetition_burst=repetition_burst,
+        )
+
+    def _cooldown_for_reason(self, reason_code: str, dimension: DimensionName) -> tuple[str, int]:
+        if reason_code == "fluency_long_pause":
+            return "fluency_pause", self.pause_cooldown_ms
+        if reason_code == "fluency_repetition_burst":
+            return "fluency_filler", self.repetition_cooldown_ms
+        if dimension == "fluency":
+            return "fluency_filler", self.filler_cooldown_ms
+        return str(dimension), self.dimension_cooldown_ms
 
     def _deliver_pending(self, t_ms: int, tts: TTSBackend | None) -> FeedbackEvent:
         assert self._pending is not None
@@ -338,18 +539,18 @@ class CoachingPolicy:
             delivered_via_tts=True,
         )
 
-        # Start cooldowns only upon actual delivery; clear that dimension's fail buffer.
-        dim_cooldown = (
-            self.repetition_cooldown_ms
-            if delivered.reason_code == "fluency_repetition_burst"
-            else self.dimension_cooldown_ms
-        )
-        self._dim_cooldown_until_ms[delivered.dimension] = start_ms + dim_cooldown
+        # Start split cooldowns & fairness timestamp only upon delivery.
+        bucket, bucket_cooldown_ms = self._cooldown_for_reason(delivered.reason_code, delivered.dimension)
+        self._bucket_cooldown_until_ms[bucket] = start_ms + bucket_cooldown_ms
+        self._last_coached_ms[bucket] = start_ms
         self._global_cooldown_until_ms = end_ms + self.global_cooldown_ms
+
         self._consecutive[delivered.dimension] = 0
         self._fail_history[delivered.dimension].clear()
         if delivered.reason_code == "fluency_long_pause":
             self._severe_pauses.clear()
+        if delivered.dimension == "steadiness":
+            self._dsp_steadiness_fail_since_ms = None
         if delivered.reason_code == "fluency_repetition_burst":
             self._repetitions.clear()
 
@@ -363,8 +564,9 @@ class CoachingPolicy:
         frame_duration_ms: int = 32,
         tts: TTSBackend | None = None,
     ) -> FeedbackEvent | None:
-        """Check natural-gap silence (>= 350 ms) and TTL (3,000 ms) per 32 ms VAD frame."""
+        """Check natural-gap silence (>= 350 ms), pace micro-gap/override, and TTL per 32 ms VAD frame."""
         if is_speech:
+            self._has_seen_speech = True
             self._continuous_silence_ms = 0
         else:
             self._continuous_silence_ms += int(frame_duration_ms)
@@ -372,13 +574,24 @@ class CoachingPolicy:
         if self._pending is None:
             return None
 
-        if (t_ms - self._pending.t_ms) > self.cue_ttl_ms:
+        pending_age_ms = t_ms - self._pending.t_ms
+        if pending_age_ms > self.cue_ttl_ms:
             self._expired_events.append(self._pending)
             self._pending = None
             return None
 
         if not is_speech and self._continuous_silence_ms >= self.natural_gap_ms:
             return self._deliver_pending(t_ms=t_ms, tts=tts)
+
+        if self._pending.reason_code == "pace_too_fast":
+            if pending_age_ms >= self.pace_soft_override_ms:
+                return self._deliver_pending(t_ms=t_ms, tts=tts)
+            if (
+                not is_speech
+                and pending_age_ms >= self.pace_micro_gap_after_ms
+                and self._continuous_silence_ms >= self.pace_micro_gap_ms
+            ):
+                return self._deliver_pending(t_ms=t_ms, tts=tts)
 
         return None
 

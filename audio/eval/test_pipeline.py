@@ -11,14 +11,15 @@ import unittest
 import wave
 from pathlib import Path
 from typing import Iterator
+from unittest import mock
 
 import numpy as np
 
 from ai.fusion import load_signal_events
 from audio.capture.replay import WavReplaySource
-from audio.features.stt import ChunkedEnglishSTT
+from audio.features.stt import ChunkedEnglishSTT, resolve_stt_runtime
 from audio.feedback.echo_gate import HalfDuplexEchoGate
-from audio.feedback.tts import MockTTSBackend
+from audio.feedback.tts import KokoroTTSBackend, MockTTSBackend, WindowsSapiTTSBackend
 from audio.main import AudioCoachPipeline, main as audio_main
 from audio.schemas import AudioFrame, TranscriptWindow
 
@@ -208,6 +209,8 @@ class TestAudioPipelineIntegration(unittest.TestCase):
                     "mock",
                     "--whisper-model",
                     "tiny.en",
+                    "--device",
+                    "cpu",
                     "--output",
                     str(out_json),
                     "--quiet",
@@ -235,6 +238,7 @@ class TestAudioPipelineIntegration(unittest.TestCase):
         pipeline = AudioCoachPipeline(
             vad_backend="auto",
             whisper_model="tiny.en",
+            device="cpu",
             tts_backend=tts,
             echo_gate=gate,
             async_stt=False,
@@ -391,6 +395,7 @@ class TestAudioPipelineIntegration(unittest.TestCase):
             pipeline = AudioCoachPipeline(
                 vad_backend="auto",
                 whisper_model="tiny.en",
+                device="cpu",
                 tts_backend=tts,
                 echo_gate=gate,
                 async_stt=True,
@@ -426,6 +431,261 @@ class TestAudioPipelineIntegration(unittest.TestCase):
                 t.name for t in threading.enumerate() if t.name.startswith("unpause-") and t.is_alive()
             ]
             self.assertEqual(leaked_threads, [])
+
+    def test_persistent_sapi5_worker_dispatch_latency_and_clean_exit(self) -> None:
+        done_event = threading.Event()
+
+        class _EventEchoGate(HalfDuplexEchoGate):
+            def on_tts_end(self, now_ms: int) -> None:
+                super().on_tts_end(now_ms)
+                done_event.set()
+
+        gate = _EventEchoGate(tail_guard_ms=400)
+        tts = WindowsSapiTTSBackend(echo_gate=gate, volume=0)
+        try:
+            tts.speak("Warmup.", now_ms=100)
+            self.assertTrue(done_event.wait(timeout=12.0), "Warmup SAPI5 cue timed out")
+
+            warm_dispatches_ms: list[float] = []
+            for idx, cue in enumerate(("Slow down slightly.", "Keep your tone steady."), start=1):
+                done_event.clear()
+                tts.speak(cue, now_ms=3000 * idx)
+                self.assertTrue(done_event.wait(timeout=10.0), f"Warm SAPI5 cue #{idx} timed out")
+                warm_dispatches_ms.append(tts.last_dispatch_ms)
+
+            self.assertTrue(all(d < 100.0 for d in warm_dispatches_ms), msg=f"Slow dispatch: {warm_dispatches_ms}")
+            print(f"\n[BENCH] persistent_sapi5_warm_dispatch_ms={[round(x, 2) for x in warm_dispatches_ms]}")
+        finally:
+            tts.stop()
+
+        self.assertIsNone(tts._active_proc)
+        self.assertEqual(tts.tts_errors, 0)
+        leaked_threads = [
+            t.name for t in threading.enumerate() if t.name.startswith("unpause-") and t.is_alive()
+        ]
+        self.assertEqual(leaked_threads, [])
+
+    def test_cuda_auto_fallback_to_cpu_tiny_en_without_crash(self) -> None:
+        with (
+            mock.patch("ctranslate2.get_cuda_device_count", return_value=1),
+            mock.patch("faster_whisper.WhisperModel", side_effect=RuntimeError("Library cublas64_12.dll is not found")),
+        ):
+            dev, model_sz, ctype, threads, hop_ms, preloaded = resolve_stt_runtime(device="auto")
+        self.assertEqual(dev, "cpu")
+        self.assertEqual(model_sz, "tiny.en")
+        self.assertEqual(ctype, "int8")
+        self.assertGreaterEqual(threads, 1)
+        self.assertEqual(hop_ms, 2000)
+        self.assertIsNone(preloaded)
+
+    def test_stt_repetition_loop_guard_caps_identical_tokens(self) -> None:
+        class _LoopingWhisperModel:
+            def transcribe(self, audio_slice: np.ndarray, **kwargs):
+                self.last_kwargs = kwargs
+                words = [_FakeWord("um", 0.05 + i * 0.03, 0.07 + i * 0.03, 0.85) for i in range(50)]
+                words.extend(
+                    [
+                        _FakeWord("we", 1.60, 1.70, 0.95),
+                        _FakeWord("the", 1.75, 1.85, 0.95),
+                        _FakeWord("the", 1.90, 2.00, 0.95),
+                        _FakeWord("built", 2.05, 2.25, 0.97),
+                    ]
+                )
+                return [_FakeSegment(words)], None
+
+        fake_model = _LoopingWhisperModel()
+        stt = ChunkedEnglishSTT(model_size="small.en", model=fake_model, window_ms=8000, hop_ms=2000)
+        pcm = (np.ones(512, dtype=np.int16) * 2000).tobytes()
+        for t_ms in range(0, 2600, 32):
+            stt.push_frame(
+                AudioFrame(
+                    frame_index=t_ms // 32,
+                    t_ms=t_ms,
+                    duration_ms=32,
+                    sample_rate_hz=SAMPLE_RATE_HZ,
+                    channels=1,
+                    pcm_s16le=pcm,
+                ),
+                is_speech=True,
+            )
+        stt.flush(2624)
+
+        self.assertEqual(fake_model.last_kwargs.get("no_repeat_ngram_size"), 3)
+        self.assertGreater(stt.loop_tokens_dropped, 40)
+        words_text = [w.word for w in stt.all_words]
+        um_count = sum(1 for w in words_text if w == "um")
+        self.assertLessEqual(um_count, 3)
+        self.assertEqual(words_text[-4:], ["we", "the", "the", "built"])
+
+    def test_expressive_600ms_dip_immune_vs_2000ms_sustained_drop_triggers(self) -> None:
+        def _write_dip_wav(path: Path, dip_s: float) -> None:
+            sr = SAMPLE_RATE_HZ
+            n_pre = int(round(6.5 * sr))
+            n_dip = int(round(dip_s * sr))
+            n_post = int(round((12.0 - 6.5 - dip_s) * sr))
+
+            def _tone(n: int, dbfs: float, offset_s: float) -> np.ndarray:
+                t = (np.arange(n, dtype=np.float64) / sr) + offset_s
+                sig = np.sin(2.0 * math.pi * 180.0 * t) + 0.35 * np.sin(2.0 * math.pi * 360.0 * t)
+                rms = float(np.sqrt(np.mean(sig * sig)))
+                return (sig * ((10.0 ** (dbfs / 20.0)) / rms)).astype(np.float32)
+
+            pcm = np.concatenate(
+                [
+                    _tone(n_pre, -16.0, 0.0),
+                    _tone(n_dip, -28.0, 6.5),
+                    _tone(n_post, -16.0, 6.5 + dip_s),
+                ]
+            )
+            pcm = np.clip(pcm, -1.0, 1.0)
+            with wave.open(str(path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes((pcm * 32767.0).astype(np.int16).tobytes())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brief_wav = Path(tmp) / "brief_600ms_dip.wav"
+            sustained_wav = Path(tmp) / "sustained_2000ms_drop.wav"
+            _write_dip_wav(brief_wav, 0.6)
+            _write_dip_wav(sustained_wav, 2.0)
+
+            gate_a = HalfDuplexEchoGate(tail_guard_ms=400)
+            pipe_a = AudioCoachPipeline(
+                vad_backend="energy",
+                tts_backend=MockTTSBackend(echo_gate=gate_a),
+                echo_gate=gate_a,
+                stt=_RecordingSTT(model=_FakeFastWhisperModel()),
+                async_stt=False,
+                quiet=True,
+            )
+            sum_a = pipe_a.run(WavReplaySource(brief_wav, realtime=False), output_path=None)
+            self.assertEqual([a for a in sum_a["alerts"] if a["dimension"] == "steadiness"], [])
+            self.assertLess(max(m.rms_drop_db for m in pipe_a.metrics_history), 9.0)
+
+            gate_b = HalfDuplexEchoGate(tail_guard_ms=400)
+            pipe_b = AudioCoachPipeline(
+                vad_backend="energy",
+                tts_backend=MockTTSBackend(echo_gate=gate_b),
+                echo_gate=gate_b,
+                stt=_RecordingSTT(model=_FakeFastWhisperModel()),
+                async_stt=False,
+                quiet=True,
+            )
+            sum_b = pipe_b.run(WavReplaySource(sustained_wav, realtime=False), output_path=None)
+            self.assertGreaterEqual(max(m.rms_drop_db for m in pipe_b.metrics_history), 9.0)
+            self.assertIn("steadiness_volume_drop", [a["reason_code"] for a in sum_b["alerts"]])
+
+    def test_pipeline_tts_mute_window_preserves_rolling_wpm(self) -> None:
+        class _Steady120WpmModel:
+            def transcribe(self, audio_slice: np.ndarray, **kwargs):
+                dur_s = float(audio_slice.size) / float(SAMPLE_RATE_HZ)
+                word_pool = ("alpha", "bravo", "charlie", "delta", "echo", "foxtrot")
+                words = []
+                idx = 0
+                t = 0.10
+                while t + 0.30 < dur_s:
+                    words.append(_FakeWord(word_pool[idx % len(word_pool)], t, t + 0.30, 0.95))
+                    idx += 1
+                    t += 0.46  # ~130 WPM nominal, ~110-125 WPM after seam/lookahead
+                return [_FakeSegment(words)], None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wav_path = Path(tmp) / "steady_120wpm_mute.wav"
+            _write_tone_wav(wav_path, duration_s=14.0)
+
+            gate = HalfDuplexEchoGate(tail_guard_ms=400)
+            tts = MockTTSBackend(echo_gate=gate)
+            stt = _RecordingSTT(model=_Steady120WpmModel(), window_ms=8000, hop_ms=2000)
+            pipeline = AudioCoachPipeline(
+                vad_backend="energy",
+                tts_backend=tts,
+                echo_gate=gate,
+                stt=stt,
+                async_stt=False,
+                quiet=True,
+            )
+            # 2,500 ms mute window: [4000, 6100] + 400 ms tail = [4000, 6500) ms
+            source = _ScheduledTtsReplaySource(
+                wav_path=wav_path,
+                echo_gate=gate,
+                tts_start_ms=4000,
+                tts_end_ms=6100,
+            )
+            summary = pipeline.run(source=source, output_path=None)
+
+            suff_wpms = [m.wpm for m in pipeline.metrics_history if m.has_sufficient_speech]
+            self.assertGreater(len(suff_wpms), 0)
+            self.assertTrue(all(w >= 105.0 for w in suff_wpms), msg=f"WPM dipped below 105: {suff_wpms}")
+            self.assertEqual([a for a in summary["alerts"] if a["reason_code"] == "pace_too_slow"], [])
+
+    def test_kokoro_tts_backend_echo_gate_and_fallback(self) -> None:
+        import io
+        import wave
+
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(24000)
+            wf.writeframes(b"\x00\x00" * 240)
+        sample_wav = buf.getvalue()
+
+        class _FakeKokoroEngine:
+            def __init__(self, wav_out: bytes | None) -> None:
+                self.wav_out = wav_out
+                self.calls: list[tuple[str, str, float]] = []
+
+            def synthesize_wav(self, text: str, voice_id: str = "claire", speed: float = 1.02) -> bytes | None:
+                self.calls.append((text, voice_id, speed))
+                return self.wav_out
+
+        clock_ms = [1000]
+        gate = HalfDuplexEchoGate(tail_guard_ms=400)
+        played: list[bytes] = []
+        done_evt = threading.Event()
+
+        def _fake_play(wav_bytes: bytes) -> None:
+            self.assertTrue(gate.is_mic_muted(clock_ms[0]))
+            clock_ms[0] += 400
+            played.append(wav_bytes)
+            done_evt.set()
+
+        backend = KokoroTTSBackend(
+            echo_gate=gate,
+            clock_ms_fn=lambda: clock_ms[0],
+            fallback_to_sapi=False,
+            engine=_FakeKokoroEngine(sample_wav),
+            playback_fn=_fake_play,
+        )
+        try:
+            backend.speak("Slow down slightly.", now_ms=clock_ms[0])
+            self.assertTrue(done_evt.wait(timeout=3.0))
+            backend._queue.join()
+            self.assertEqual(played, [sample_wav])
+            # End at 1400 -> muted through 1799 (400 ms tail guard), unmuted at 1800.
+            self.assertTrue(gate.is_mic_muted(1799))
+            self.assertFalse(gate.is_mic_muted(1800))
+        finally:
+            backend.stop()
+
+        # Unavailable Kokoro returns None cleanly without crashing when fallback_to_sapi=False.
+        unavailable = KokoroTTSBackend(
+            echo_gate=HalfDuplexEchoGate(tail_guard_ms=400),
+            fallback_to_sapi=False,
+            engine=_FakeKokoroEngine(None),
+        )
+        try:
+            s_ms, e_ms = unavailable.speak("Test cue.", now_ms=500)
+            self.assertEqual(s_ms, 500)
+            self.assertGreater(e_ms, s_ms)
+            time.sleep(0.1)
+            self.assertEqual(unavailable.tts_errors, 0)
+        finally:
+            unavailable.stop()
+
+        leaked = [t.name for t in threading.enumerate() if t.is_alive() and t.name.startswith("unpause-kokoro")]
+        self.assertEqual(leaked, [])
 
 
 if __name__ == "__main__":

@@ -107,12 +107,12 @@ class AcousticFeatureExtractor:
 
     def __init__(
         self,
-        window_ms: int = 10000,
+        window_ms: int = 8000,
         vad: VoiceActivityDetector | None = None,
         fmin_hz: float = 75.0,
         fmax_hz: float = 400.0,
-        min_periodicity: float = 0.60,
-        drop_min_frames: int = 10,
+        min_periodicity: float = 0.75,
+        drop_min_frames: int = 50,
     ) -> None:
         self.window_ms = int(window_ms)
         self.vad = vad if vad is not None else VoiceActivityDetector(backend="auto")
@@ -159,33 +159,24 @@ class AcousticFeatureExtractor:
         if not voiced_vals:
             return 0.0, 0.0
         voiced_arr = np.asarray(voiced_vals, dtype=np.float64)
-        rms_std = float(np.std(voiced_arr))
-        if voiced_arr.size < self.drop_min_frames:
+        csum = np.concatenate(([0.0], np.cumsum(voiced_arr)))
+        if voiced_arr.size >= 16:
+            s16 = (csum[16:] - csum[:-16]) / 16.0
+            rms_std = float(np.std(s16))
+        else:
+            rms_std = float(np.std(voiced_arr))
+
+        k = self.drop_min_frames
+        if voiced_arr.size < max(k, 50):
             return rms_std, 0.0
 
-        med_rms = float(np.median(voiced_arr))
-        min_subspan_mean = med_rms
-        run: list[float] = []
+        # Anchor against median voiced level and scan sustained k-frame (~1.6 s) voiced spans
+        # so brief expressive 0.5 s phrase dips do not trigger false volume-drop alerts.
+        ref_rms = float(np.median(voiced_arr))
+        means = (csum[k:] - csum[:-k]) / float(k)
+        min_subspan_mean = float(np.min(means))
 
-        def _flush_run(items: list[float], current_min: float) -> float:
-            if len(items) < self.drop_min_frames:
-                return current_min
-            arr = np.asarray(items, dtype=np.float64)
-            csum = np.concatenate(([0.0], np.cumsum(arr)))
-            means = (csum[self.drop_min_frames :] - csum[: -self.drop_min_frames]) / float(
-                self.drop_min_frames
-            )
-            return min(current_min, float(np.min(means)))
-
-        for _, is_sp, rms in self._frame_history:
-            if is_sp:
-                run.append(rms)
-            else:
-                min_subspan_mean = _flush_run(run, min_subspan_mean)
-                run.clear()
-        min_subspan_mean = _flush_run(run, min_subspan_mean)
-
-        drop_db = float(max(0.0, min(120.0, med_rms - min_subspan_mean)))
+        drop_db = float(max(0.0, min(120.0, ref_rms - min_subspan_mean)))
         return rms_std, drop_db
 
     def process_frame(self, frame: AudioFrame) -> AcousticFeatures:

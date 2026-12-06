@@ -45,11 +45,11 @@ def _compute_fragment_ratio(transcript: TranscriptWindow, gap_ms: int = 800) -> 
 
 
 class RollingAnalyzer:
-    """Deterministic Stage 2 evaluator operating on 10 s rolling windows."""
+    """Deterministic Stage 2 evaluator operating on 8 s rolling windows."""
 
     def __init__(
         self,
-        window_ms: int = 10000,
+        window_ms: int = 8000,
         clarity_word_conf_fail: float = 0.50,
         clarity_word_conf_optimal: float = 0.75,
     ) -> None:
@@ -78,12 +78,16 @@ class RollingAnalyzer:
         transcript: TranscriptWindow,
         recent_pauses: Sequence[PauseInterval] = (),
         voiced_rms_mean_dbfs: float | None = None,
+        gated_tts_ms: int = 0,
     ) -> DimensionMetrics:
         """Evaluate all 4 objective English dimensions on the current rolling window."""
         t0 = time.perf_counter()
 
+        clamped_gated_ms = max(0, min(int(gated_tts_ms), transcript.effective_window_ms))
+        ungated_window_ms = max(0, transcript.effective_window_ms - clamped_gated_ms)
+
         has_sufficient_speech = (
-            transcript.effective_window_ms >= 4000
+            ungated_window_ms >= 4000
             and acoustic.voiced_ratio >= 0.30
             and transcript.word_count >= 5
             and acoustic.voiced_frame_count >= 40
@@ -99,7 +103,7 @@ class RollingAnalyzer:
             1 if acoustic.active_pause_ms >= 1200 else 0
         )
 
-        effective_s = max(transcript.effective_window_ms / 1000.0, 1.0)
+        effective_s = max(ungated_window_ms / 1000.0, 1.0)
         words = transcript.words
         pause_gap_s = sum(
             (w2.start_ms - w1.end_ms) / 1000.0
@@ -185,7 +189,7 @@ class RollingAnalyzer:
 
             # 3. Vocal Steadiness
             pitch_fail = (
-                acoustic.pitch_std_semitones > 5.5 or acoustic.pitch_range_p90_p10_semitones > 12.0
+                acoustic.pitch_std_semitones > 5.8 or acoustic.pitch_range_p90_p10_semitones > 13.8
             )
             rms_fail = acoustic.rms_std_dbfs > 7.5 or acoustic.rms_drop_db >= 9.0
             steadiness_passed = not (pitch_fail or rms_fail)

@@ -1,0 +1,1207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Unpause — Live Audio Coach</title>
+  <style>
+    :root {
+      --bg: #0f141b;
+      --surface: #171e28;
+      --surface-2: #1e2734;
+      --border: #2a3545;
+      --text: #eef2f7;
+      --muted: #93a1b5;
+      --accent: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.14);
+
+      --fluency: #f59e0b;
+      --fluency-bg: rgba(245, 158, 11, 0.14);
+      --pace: #38bdf8;
+      --pace-bg: rgba(56, 189, 248, 0.14);
+      --steadiness: #a78bfa;
+      --steadiness-bg: rgba(167, 139, 250, 0.15);
+      --clarity: #2dd4bf;
+      --clarity-bg: rgba(45, 212, 191, 0.14);
+
+      --ok: #34d399;
+      --warn: #fbbf24;
+      --danger: #f87171;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 14px 22px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .brand-dot {
+      width: 11px;
+      height: 11px;
+      border-radius: 50%;
+      background: var(--ok);
+      box-shadow: 0 0 12px rgba(52, 211, 153, 0.7);
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 1.08rem;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+    }
+
+    .brand-sub {
+      color: var(--muted);
+      font-size: 0.84rem;
+    }
+
+    .header-status {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 12px;
+      border-radius: 999px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--muted);
+    }
+
+    .status-badge {
+      transition: background 0.18s ease, color 0.18s ease, border-color 0.18s ease;
+    }
+
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+
+    .status-idle { color: var(--muted); }
+    .status-starting { color: var(--pace); border-color: rgba(56, 189, 248, 0.4); background: var(--pace-bg); }
+    .status-listening { color: var(--ok); border-color: rgba(52, 211, 153, 0.45); background: rgba(52, 211, 153, 0.13); }
+    .status-tts_muted { color: var(--warn); border-color: rgba(251, 191, 36, 0.5); background: rgba(251, 191, 36, 0.14); }
+    .status-error { color: var(--danger); border-color: rgba(248, 113, 113, 0.5); background: rgba(248, 113, 113, 0.14); }
+
+    .pill-tts-err {
+      color: #fecaca;
+      border-color: rgba(248, 113, 113, 0.55);
+      background: rgba(248, 113, 113, 0.16);
+      display: none;
+    }
+
+    main {
+      flex: 1;
+      display: grid;
+      grid-template-columns: minmax(0, 1.2fr) minmax(340px, 0.95fr);
+      gap: 18px;
+      padding: 18px 22px 22px;
+      max-width: 1440px;
+      width: 100%;
+      margin: 0 auto;
+    }
+
+    @media (max-width: 980px) {
+      main {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 15px;
+      min-width: 0;
+    }
+
+    .panel-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .panel-title {
+      margin: 0;
+      font-size: 0.98rem;
+      font-weight: 650;
+      color: var(--text);
+    }
+
+    .panel-caption {
+      font-size: 0.8rem;
+      color: var(--muted);
+    }
+
+    .controls-section {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 15px;
+    }
+
+    .field-row {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .field-label {
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      font-weight: 650;
+    }
+
+    select {
+      width: 100%;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 9px 11px;
+      font: inherit;
+      font-size: 0.86rem;
+    }
+
+    .action-row {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+
+    button {
+      font: inherit;
+      cursor: pointer;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: #243041;
+      color: var(--text);
+      padding: 9px 14px;
+      font-size: 0.86rem;
+      font-weight: 600;
+      transition: background 0.15s ease, border-color 0.15s ease, transform 0.08s ease;
+    }
+
+    button:hover:not(:disabled) {
+      background: #2c3a4f;
+      border-color: #3f526d;
+    }
+
+    button:active:not(:disabled) {
+      transform: translateY(1px);
+    }
+
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .btn-primary {
+      flex: 1;
+      min-width: 190px;
+      text-align: center;
+      background: rgba(52, 211, 153, 0.16);
+      border-color: rgba(52, 211, 153, 0.55);
+      color: #d1fae5;
+      padding: 10px 16px;
+      font-size: 0.92rem;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: rgba(52, 211, 153, 0.25);
+      border-color: rgba(52, 211, 153, 0.8);
+    }
+
+    .btn-primary.running {
+      background: rgba(248, 113, 113, 0.18);
+      border-color: rgba(248, 113, 113, 0.55);
+      color: #fecaca;
+    }
+
+    .btn-primary.running:hover:not(:disabled) {
+      background: rgba(248, 113, 113, 0.28);
+      border-color: rgba(248, 113, 113, 0.8);
+    }
+
+    .btn-test-sound {
+      background: var(--accent-soft);
+      border-color: rgba(56, 189, 248, 0.45);
+      color: #bae6fd;
+    }
+
+    .btn-test-sound:hover:not(:disabled) {
+      background: rgba(56, 189, 248, 0.22);
+      border-color: rgba(56, 189, 248, 0.75);
+    }
+
+    .settings-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding-top: 8px;
+      border-top: 1px solid rgba(255, 255, 255, 0.06);
+    }
+
+    .toggle-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .toggle-group {
+      display: inline-flex;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      overflow: hidden;
+      background: var(--bg);
+    }
+
+    .toggle-group button {
+      border: none;
+      border-radius: 0;
+      background: transparent;
+      padding: 6px 11px;
+      font-size: 0.8rem;
+      color: var(--muted);
+    }
+
+    .toggle-group button.selected {
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 650;
+    }
+
+    .sound-result {
+      font-size: 0.8rem;
+      color: var(--muted);
+    }
+
+    /* Mic Level Meter */
+    .mic-meter-card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 15px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .mic-meter-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 0.8rem;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .mic-meter-track {
+      height: 10px;
+      border-radius: 999px;
+      background: var(--bg);
+      border: 1px solid rgba(255, 255, 255, 0.05);
+      overflow: hidden;
+    }
+
+    .mic-meter-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #34d399, #38bdf8);
+      transition: width 0.12s ease-out, background 0.15s ease;
+    }
+
+    .mic-meter-fill.muted {
+      background: var(--warn);
+    }
+
+    .window-banner {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 0.78rem;
+      color: var(--accent);
+      font-weight: 600;
+      letter-spacing: 0.02em;
+    }
+
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+
+    @media (max-width: 600px) {
+      .metrics-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .metric-card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 15px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .metric-label {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 0.77rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      font-weight: 650;
+    }
+
+    .metric-value {
+      font-size: 1.78rem;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      letter-spacing: -0.02em;
+    }
+
+    .metric-sub {
+      font-size: 0.8rem;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .subscore-bars {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+      margin-top: 2px;
+    }
+
+    .bar-item {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      font-size: 0.74rem;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .bar-track {
+      height: 5px;
+      border-radius: 999px;
+      background: var(--bg);
+      overflow: hidden;
+    }
+
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      width: 0%;
+      transition: width 0.25s ease;
+    }
+
+    .transcript-box {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 13px 15px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .transcript-header {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      font-weight: 650;
+    }
+
+    .transcript-text {
+      min-height: 48px;
+      font-size: 0.94rem;
+      color: var(--text);
+      word-break: break-word;
+    }
+
+    .transcript-text.empty {
+      color: var(--muted);
+      font-style: italic;
+    }
+
+    /* Right Panel: Coaching Side Chat */
+    .chat-panel {
+      height: calc(100vh - 102px);
+      min-height: 520px;
+    }
+
+    @media (max-width: 980px) {
+      .chat-panel {
+        height: 560px;
+      }
+    }
+
+    .chat-feed {
+      flex: 1;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+      padding-right: 4px;
+    }
+
+    .chat-empty {
+      margin: auto;
+      text-align: center;
+      color: var(--muted);
+      max-width: 280px;
+      font-size: 0.88rem;
+    }
+
+    .coach-bubble {
+      border-radius: 12px;
+      padding: 12px 14px;
+      border: 1px solid var(--border);
+      border-left-width: 4px;
+      background: var(--surface-2);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      animation: popIn 0.18s ease-out;
+    }
+
+    @keyframes popIn {
+      from { opacity: 0; transform: translateY(5px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    .dim-fluency { border-left-color: var(--fluency); background: linear-gradient(90deg, var(--fluency-bg), var(--surface-2) 55%); }
+    .dim-pace { border-left-color: var(--pace); background: linear-gradient(90deg, var(--pace-bg), var(--surface-2) 55%); }
+    .dim-steadiness { border-left-color: var(--steadiness); background: linear-gradient(90deg, var(--steadiness-bg), var(--surface-2) 55%); }
+    .dim-clarity { border-left-color: var(--clarity); background: linear-gradient(90deg, var(--clarity-bg), var(--surface-2) 55%); }
+
+    .bubble-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 0.78rem;
+    }
+
+    .dim-tag {
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.72rem;
+    }
+
+    .tag-fluency { color: var(--fluency); background: var(--fluency-bg); }
+    .tag-pace { color: var(--pace); background: var(--pace-bg); }
+    .tag-steadiness { color: var(--steadiness); background: var(--steadiness-bg); }
+    .tag-clarity { color: var(--clarity); background: var(--clarity-bg); }
+
+    .bubble-time {
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      font-size: 0.77rem;
+    }
+
+    .bubble-msg {
+      font-size: 0.98rem;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .bubble-meta {
+      font-size: 0.78rem;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .summary-card {
+      border-radius: 12px;
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      background: linear-gradient(135deg, rgba(56, 189, 248, 0.12), rgba(30, 39, 52, 0.95));
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      animation: popIn 0.2s ease-out;
+    }
+
+    .summary-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 8px;
+    }
+
+    .summary-head h3 {
+      margin: 0;
+      font-size: 0.94rem;
+      font-weight: 700;
+      color: var(--accent);
+    }
+
+    .summary-score-big {
+      font-size: 1.3rem;
+      font-weight: 750;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .summary-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+      font-size: 0.8rem;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .summary-cell {
+      background: rgba(15, 20, 27, 0.55);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 8px;
+      text-align: center;
+    }
+
+    .summary-cell strong {
+      display: block;
+      font-size: 0.95rem;
+      color: var(--text);
+    }
+
+    .summary-cell span {
+      font-size: 0.72rem;
+      color: var(--muted);
+    }
+
+    .summary-foot {
+      font-size: 0.78rem;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+
+    .error-banner {
+      display: none;
+      background: rgba(248, 113, 113, 0.14);
+      border: 1px solid rgba(248, 113, 113, 0.45);
+      color: #fecaca;
+      border-radius: 10px;
+      padding: 9px 12px;
+      font-size: 0.84rem;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="brand-dot"></div>
+      <div>
+        <h1>Unpause Live Audio Coach</h1>
+        <div class="brand-sub">Live microphone English speaking coach &amp; spoken TTS side-chat</div>
+      </div>
+    </div>
+    <div class="header-status">
+      <span id="ttsErrorPill" class="pill pill-tts-err"></span>
+      <span id="runtimePill" class="pill">Model: standby</span>
+      <span id="statusBadge" class="pill status-badge status-idle">
+        <span class="status-dot"></span>
+        <span id="statusLabel">Idle</span>
+      </span>
+    </div>
+  </header>
+
+  <main>
+    <!-- Left Panel: Live Microphone Monitor -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2 class="panel-title">Live Microphone Monitor</h2>
+        <span id="hopClock" class="panel-caption">00:00.0</span>
+      </div>
+
+      <div id="errorBanner" class="error-banner"></div>
+
+      <div class="controls-section">
+        <div class="field-row">
+          <label class="field-label" for="micSelect">Microphone Input</label>
+          <select id="micSelect" aria-label="Select microphone input device"></select>
+        </div>
+
+        <div class="action-row">
+          <button type="button" id="btnToggleSession" class="btn-primary" onclick="toggleLiveSession()">
+            Start Live Coaching
+          </button>
+          <button type="button" id="btnTestSound" class="btn-test-sound" onclick="testSpeakerSound()">
+            Test Speaker Sound
+          </button>
+        </div>
+
+        <div class="settings-row">
+          <div class="toggle-wrap">
+            <span class="panel-caption">Speaker Audio:</span>
+            <div class="toggle-group" role="group" aria-label="Speaker TTS mode">
+              <button type="button" id="ttsSapiBtn" class="selected" onclick="setTtsMode('sapi')">ON [SAPI5]</button>
+              <button type="button" id="ttsMockBtn" onclick="setTtsMode('mock')">OFF [Mock]</button>
+            </div>
+
+            <span class="panel-caption">Compute:</span>
+            <div class="toggle-group" role="group" aria-label="Whisper compute device">
+              <button type="button" id="devCpuBtn" class="selected" onclick="setDeviceMode('cpu')">CPU</button>
+              <button type="button" id="devAutoBtn" onclick="setDeviceMode('auto')">Auto</button>
+            </div>
+          </div>
+          <span id="soundResult" class="sound-result"></span>
+        </div>
+      </div>
+
+      <div class="mic-meter-card">
+        <div class="mic-meter-top">
+          <span id="micActivityText">Mic idle — click Start Live Coaching and speak normally</span>
+          <span id="micDbfsText">-- dBFS</span>
+        </div>
+        <div class="mic-meter-track">
+          <div id="micMeterFill" class="mic-meter-fill"></div>
+        </div>
+      </div>
+
+      <div class="window-banner">
+        <span>Rolling 8 s Window (updates every 2 s)</span>
+        <span class="panel-caption">Live cues trigger immediately after sustained breach</span>
+      </div>
+
+      <div class="metrics-grid">
+        <div class="metric-card">
+          <div class="metric-label">
+            <span>WPM (Rolling 8 s Window)</span>
+            <span id="paceSubScore">Pace --</span>
+          </div>
+          <div class="metric-value" id="metricWpm">--</div>
+          <div class="metric-sub" id="metricWpmSub">Target 125–165 WPM</div>
+        </div>
+
+        <div class="metric-card">
+          <div class="metric-label">
+            <span>Fillers (Rolling 8 s Window)</span>
+            <span id="fluencySubScore">Fluency --</span>
+          </div>
+          <div class="metric-value" id="metricFillers">--</div>
+          <div class="metric-sub" id="metricFillersSub">Updates every 2 s</div>
+        </div>
+
+        <div class="metric-card">
+          <div class="metric-label">
+            <span>Pitch Steadiness (8 s Window)</span>
+            <span id="steadinessSubScore">Steadiness --</span>
+          </div>
+          <div class="metric-value" id="metricPitchStd">--</div>
+          <div class="metric-sub" id="metricRmsDrop">RMS drop: -- dB</div>
+        </div>
+
+        <div class="metric-card">
+          <div class="metric-label">
+            <span>Overall Score (0–100)</span>
+            <span id="claritySubScore">Clarity --</span>
+          </div>
+          <div class="metric-value" id="metricScore">--</div>
+          <div class="subscore-bars">
+            <div class="bar-item">
+              <span>Flu <b id="barValFlu">--</b></span>
+              <div class="bar-track"><div class="bar-fill" id="barFlu" style="background:var(--fluency)"></div></div>
+            </div>
+            <div class="bar-item">
+              <span>Pac <b id="barValPac">--</b></span>
+              <div class="bar-track"><div class="bar-fill" id="barPac" style="background:var(--pace)"></div></div>
+            </div>
+            <div class="bar-item">
+              <span>Std <b id="barValStd">--</b></span>
+              <div class="bar-track"><div class="bar-fill" id="barStd" style="background:var(--steadiness)"></div></div>
+            </div>
+            <div class="bar-item">
+              <span>Clr <b id="barValClr">--</b></span>
+              <div class="bar-track"><div class="bar-fill" id="barClr" style="background:var(--clarity)"></div></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="transcript-box">
+        <div class="transcript-header">
+          <span>Rolling Transcript (8 s Window · updates every 2 s)</span>
+          <span id="transcriptMeta">Waiting for speech</span>
+        </div>
+        <div id="transcriptText" class="transcript-text empty">Speak into your microphone after starting a session to see live transcription.</div>
+      </div>
+    </section>
+
+    <!-- Right Panel: Coaching Side Chat -->
+    <section class="panel chat-panel">
+      <div class="panel-header">
+        <div>
+          <h2 class="panel-title">Coaching Side Chat</h2>
+          <div class="panel-caption">Timestamped cues + spoken audio feedback + Session Summary</div>
+        </div>
+        <button type="button" onclick="clearChat()">Clear Feed</button>
+      </div>
+
+      <div id="chatFeed" class="chat-feed">
+        <div id="chatEmpty" class="chat-empty">
+          Speak into your microphone after pressing <strong>Start Live Coaching</strong>. Sustained pace, filler, pause, steadiness, or clarity cues appear here and speak aloud when Speaker Audio is ON.
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const state = {
+      tts: "sapi",
+      device: "cpu",
+      sessionState: "idle",
+      eventSource: null,
+    };
+
+    function showError(msg) {
+      const el = document.getElementById("errorBanner");
+      if (!msg) {
+        el.style.display = "none";
+        el.textContent = "";
+      } else {
+        el.style.display = "block";
+        el.textContent = msg;
+      }
+    }
+
+    function setTtsMode(mode) {
+      state.tts = mode;
+      document.getElementById("ttsSapiBtn").classList.toggle("selected", mode === "sapi");
+      document.getElementById("ttsMockBtn").classList.toggle("selected", mode === "mock");
+    }
+
+    function setDeviceMode(device) {
+      state.device = device;
+      document.getElementById("devCpuBtn").classList.toggle("selected", device === "cpu");
+      document.getElementById("devAutoBtn").classList.toggle("selected", device === "auto");
+    }
+
+    function isSessionActive() {
+      return state.sessionState === "starting" || state.sessionState === "listening" || state.sessionState === "tts_muted";
+    }
+
+    function syncSessionButton() {
+      const btn = document.getElementById("btnToggleSession");
+      if (isSessionActive()) {
+        btn.textContent = "Stop Session";
+        btn.classList.add("running");
+      } else {
+        btn.textContent = "Start Live Coaching";
+        btn.classList.remove("running");
+      }
+    }
+
+    function resetLiveMetrics() {
+      document.getElementById("hopClock").textContent = "00:00.0";
+      document.getElementById("metricWpm").textContent = "--";
+      document.getElementById("metricWpmSub").textContent = "Target 125–165 WPM";
+      document.getElementById("metricFillers").textContent = "--";
+      document.getElementById("metricFillersSub").textContent = "Updates every 2 s";
+      document.getElementById("metricPitchStd").textContent = "--";
+      document.getElementById("metricRmsDrop").textContent = "RMS drop: -- dB";
+      document.getElementById("metricScore").textContent = "--";
+      document.getElementById("paceSubScore").textContent = "Pace --";
+      document.getElementById("fluencySubScore").textContent = "Fluency --";
+      document.getElementById("steadinessSubScore").textContent = "Steadiness --";
+      document.getElementById("claritySubScore").textContent = "Clarity --";
+      ["Flu", "Pac", "Std", "Clr"].forEach((s) => {
+        document.getElementById("barVal" + s).textContent = "--";
+        document.getElementById("bar" + s).style.width = "0%";
+      });
+      document.getElementById("micMeterFill").style.width = "0%";
+      document.getElementById("micMeterFill").classList.remove("muted");
+      document.getElementById("micDbfsText").textContent = "-- dBFS";
+      document.getElementById("micActivityText").textContent = "Opening microphone...";
+      const tr = document.getElementById("transcriptText");
+      tr.textContent = "Listening for speech...";
+      tr.classList.add("empty");
+      document.getElementById("transcriptMeta").textContent = "Waiting for speech";
+    }
+
+    function clearChat() {
+      const feed = document.getElementById("chatFeed");
+      feed.innerHTML = '<div id="chatEmpty" class="chat-empty">Speak into your microphone after pressing <strong>Start Live Coaching</strong>. Sustained pace, filler, pause, steadiness, or clarity cues appear here and speak aloud when Speaker Audio is ON.</div>';
+    }
+
+    function appendSystemNote(text) {
+      const feed = document.getElementById("chatFeed");
+      const empty = document.getElementById("chatEmpty");
+      if (empty) empty.remove();
+      const note = document.createElement("div");
+      note.className = "panel-caption";
+      note.style.padding = "4px 2px";
+      note.textContent = text;
+      feed.appendChild(note);
+      feed.scrollTop = feed.scrollHeight;
+    }
+
+    function updateStatus(data) {
+      const badge = document.getElementById("statusBadge");
+      const label = document.getElementById("statusLabel");
+      const runtimePill = document.getElementById("runtimePill");
+      const ttsErrPill = document.getElementById("ttsErrorPill");
+
+      const st = data.state || "idle";
+      state.sessionState = st;
+      syncSessionButton();
+
+      badge.className = "pill status-badge status-" + st;
+      label.textContent = data.label || st;
+
+      if (data.resolved_whisper_model || data.resolved_device) {
+        const model = data.resolved_whisper_model || "?";
+        const dev = data.resolved_device || "?";
+        runtimePill.textContent = `Model: ${model} (${dev})`;
+      }
+      if (data.timestamp) {
+        document.getElementById("hopClock").textContent = data.timestamp;
+      }
+
+      if ((data.tts_errors && data.tts_errors > 0) || data.last_tts_error) {
+        ttsErrPill.style.display = "inline-flex";
+        ttsErrPill.textContent = `TTS error: ${data.last_tts_error || "failed"}`;
+      } else {
+        ttsErrPill.style.display = "none";
+      }
+
+      if (st === "idle") {
+        document.getElementById("micMeterFill").style.width = "0%";
+        document.getElementById("micMeterFill").classList.remove("muted");
+        document.getElementById("micActivityText").textContent = "Mic idle — click Start Live Coaching and speak normally";
+      } else if (st === "error") {
+        showError(data.label || "Session error");
+      }
+    }
+
+    function updateLevel(d) {
+      const fill = document.getElementById("micMeterFill");
+      const dbfsEl = document.getElementById("micDbfsText");
+      const actEl = document.getElementById("micActivityText");
+      const rms = Number(d.rms_dbfs ?? -80);
+      dbfsEl.textContent = d.is_muted ? "muted" : `${rms.toFixed(1)} dBFS`;
+
+      if (d.is_muted) {
+        fill.style.width = "100%";
+        fill.classList.add("muted");
+        actEl.textContent = "TTS Speaking — Mic Muted";
+      } else {
+        fill.classList.remove("muted");
+        const pct = Math.max(0, Math.min(100, ((rms + 60.0) / 50.0) * 100.0));
+        fill.style.width = `${pct.toFixed(0)}%`;
+        actEl.textContent = d.is_speech ? "Voice detected" : "Mic active (quiet)";
+      }
+
+      if ((d.tts_errors && d.tts_errors > 0) || d.last_tts_error) {
+        const ttsErrPill = document.getElementById("ttsErrorPill");
+        ttsErrPill.style.display = "inline-flex";
+        ttsErrPill.textContent = `TTS error: ${d.last_tts_error || "failed"}`;
+      }
+    }
+
+    function updateTelemetry(d) {
+      document.getElementById("hopClock").textContent = d.timestamp || "00:00.0";
+      document.getElementById("metricWpm").textContent = Number(d.wpm).toFixed(1);
+      document.getElementById("metricWpmSub").textContent = `Articulation: ${Number(d.articulation_wpm).toFixed(1)} WPM`;
+
+      document.getElementById("metricFillers").textContent = String(d.fillers);
+      document.getElementById("metricFillersSub").textContent = `${Number(d.fillers_per_min).toFixed(1)}/min · Reps: ${d.repetitions} · Max pause: ${d.longest_pause_ms}ms`;
+
+      document.getElementById("metricPitchStd").textContent = `${Number(d.pitch_std_semitones).toFixed(2)} st`;
+      document.getElementById("metricRmsDrop").textContent = `RMS drop: ${Number(d.rms_drop_db).toFixed(1)} dB · Range: ${Number(d.pitch_range_semitones).toFixed(1)} st`;
+
+      const sub = d.subscores || {};
+      document.getElementById("metricScore").textContent = Number(d.overall_score).toFixed(1);
+      document.getElementById("paceSubScore").textContent = `Pace ${Math.round(sub.pace || 0)}`;
+      document.getElementById("fluencySubScore").textContent = `Fluency ${Math.round(sub.fluency || 0)}`;
+      document.getElementById("steadinessSubScore").textContent = `Steadiness ${Math.round(sub.steadiness || 0)}`;
+      document.getElementById("claritySubScore").textContent = `Clarity ${Math.round(sub.clarity || 0)}`;
+
+      [
+        ["Flu", sub.fluency],
+        ["Pac", sub.pace],
+        ["Std", sub.steadiness],
+        ["Clr", sub.clarity],
+      ].forEach(([k, val]) => {
+        const n = Math.max(0, Math.min(100, Number(val || 0)));
+        document.getElementById("barVal" + k).textContent = Math.round(n);
+        document.getElementById("bar" + k).style.width = n + "%";
+      });
+
+      const tr = document.getElementById("transcriptText");
+      const meta = document.getElementById("transcriptMeta");
+      if (d.transcript && d.transcript.trim()) {
+        tr.textContent = d.transcript;
+        tr.classList.remove("empty");
+      } else {
+        tr.textContent = "(no new speech in rolling 8 s window)";
+        tr.classList.add("empty");
+      }
+      meta.textContent = `${d.timestamp} · ${d.has_sufficient_speech ? "active speech" : "warming window"}`;
+    }
+
+    function appendCoachBubble(ev) {
+      const feed = document.getElementById("chatFeed");
+      const empty = document.getElementById("chatEmpty");
+      if (empty) empty.remove();
+
+      const dim = (ev.dimension || "fluency").toLowerCase();
+      const dimLabel = dim.charAt(0).toUpperCase() + dim.slice(1);
+      const bubble = document.createElement("div");
+      bubble.className = `coach-bubble dim-${dim}`;
+      bubble.innerHTML = `
+        <div class="bubble-top">
+          <span class="dim-tag tag-${dim}">${escapeHtml(dimLabel)}</span>
+          <span class="bubble-time">${escapeHtml(ev.timestamp || "")}${ev.delivered_via_tts ? " · spoken" : ""}</span>
+        </div>
+        <div class="bubble-msg">${escapeHtml(ev.message || ev.cue_text || "")}</div>
+        <div class="bubble-meta">${escapeHtml(ev.reason_code || ev.reason || "")} · ${escapeHtml(ev.metric_name || "")}=${ev.metric_value} (threshold ${ev.threshold})</div>
+      `;
+      feed.appendChild(bubble);
+      feed.scrollTop = feed.scrollHeight;
+    }
+
+    function appendSummaryCard(summary) {
+      const feed = document.getElementById("chatFeed");
+      const empty = document.getElementById("chatEmpty");
+      if (empty) empty.remove();
+
+      const sc = summary.session_score || {};
+      const durS = ((summary.duration_ms || 0) / 1000).toFixed(1);
+      const card = document.createElement("div");
+      card.className = "summary-card";
+      card.innerHTML = `
+        <div class="summary-head">
+          <h3>Session Summary</h3>
+          <span class="summary-score-big">${Number(sc.overall_score_0_100 || 0).toFixed(1)} / 100</span>
+        </div>
+        <div class="summary-grid">
+          <div class="summary-cell"><strong>${Number(sc.fluency_score_0_100 || 0).toFixed(1)}</strong><span>Fluency</span></div>
+          <div class="summary-cell"><strong>${Number(sc.pace_score_0_100 || 0).toFixed(1)}</strong><span>Pace</span></div>
+          <div class="summary-cell"><strong>${Number(sc.steadiness_score_0_100 || 0).toFixed(1)}</strong><span>Steadiness</span></div>
+          <div class="summary-cell"><strong>${Number(sc.clarity_score_0_100 || 0).toFixed(1)}</strong><span>Clarity</span></div>
+        </div>
+        <div class="summary-foot">
+          <span>Duration: ${durS}s</span>
+          <span>Alerts: ${sc.total_alerts_triggered ?? (summary.alerts || []).length}</span>
+          <span>Avg RTF: ${Number(summary.avg_rtf || 0).toFixed(3)}</span>
+          <span>Exported events: ${summary.exported_events_count ?? 0}</span>
+        </div>
+      `;
+      feed.appendChild(card);
+      feed.scrollTop = feed.scrollHeight;
+    }
+
+    function escapeHtml(str) {
+      return String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    async function loadDevices() {
+      const select = document.getElementById("micSelect");
+      try {
+        const res = await fetch("/api/devices");
+        const data = await res.json();
+        const devices = data.devices || [];
+        const defaultIdx = data.default_index;
+
+        select.innerHTML = "";
+        const defaultDev = devices.find((d) => d.index === defaultIdx);
+        const sysOpt = document.createElement("option");
+        sysOpt.value = "";
+        sysOpt.textContent = defaultDev
+          ? `System Default (${defaultDev.name})`
+          : "System Default Microphone";
+        select.appendChild(sysOpt);
+
+        devices.forEach((d) => {
+          const opt = document.createElement("option");
+          opt.value = String(d.index);
+          const tag = d.index === defaultIdx ? " (default)" : "";
+          opt.textContent = `[${d.index}] ${d.name}${tag}`;
+          select.appendChild(opt);
+        });
+      } catch (err) {
+        select.innerHTML = '<option value="">System Default Microphone</option>';
+        showError("Failed to query microphone devices: " + err.message);
+      }
+    }
+
+    async function toggleLiveSession() {
+      if (isSessionActive()) {
+        await stopSession();
+        return;
+      }
+      await startLiveMic();
+    }
+
+    async function startLiveMic() {
+      showError(null);
+      resetLiveMetrics();
+      const micVal = document.getElementById("micSelect").value;
+      const micDevice = micVal === "" ? null : parseInt(micVal, 10);
+      const micText = document.getElementById("micSelect").selectedOptions[0]?.textContent || "System Default";
+      appendSystemNote(`Started Live Microphone (${micText}, ${state.tts === "sapi" ? "TTS ON [SAPI5]" : "TTS OFF [Mock]"}, ${state.device})`);
+
+      try {
+        const res = await fetch("/api/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mode: "live",
+            tts: state.tts,
+            device: state.device,
+            mic_device: micDevice,
+            realtime: true,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          showError(data.error || "Failed to start live session");
+        }
+      } catch (err) {
+        showError("Start request failed: " + err.message);
+      }
+    }
+
+    async function stopSession() {
+      showError(null);
+      try {
+        const res = await fetch("/api/stop", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          showError(data.error || "Stop failed");
+        }
+      } catch (err) {
+        showError("Stop request failed: " + err.message);
+      }
+    }
+
+    async function testSpeakerSound() {
+      const btn = document.getElementById("btnTestSound");
+      const out = document.getElementById("soundResult");
+      showError(null);
+      btn.disabled = true;
+      out.textContent = "Speaking...";
+      try {
+        const res = await fetch("/api/test-sound", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: "Audio coach ready." }),
+        });
+        const data = await res.json();
+        if (data.ok) {
+          out.textContent = `Played "Audio coach ready." (${data.dispatch_ms} ms dispatch)`;
+        } else {
+          out.textContent = "Speaker test failed";
+          showError("Speaker sound test failed: " + (data.error || "unknown error"));
+        }
+      } catch (err) {
+        out.textContent = "Speaker test failed";
+        showError("Speaker sound test error: " + err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    function connectStream() {
+      if (state.eventSource) {
+        state.eventSource.close();
+      }
+      const es = new EventSource("/api/stream");
+      state.eventSource = es;
+
+      es.addEventListener("status", (e) => {
+        updateStatus(JSON.parse(e.data));
+      });
+      es.addEventListener("level", (e) => {
+        updateLevel(JSON.parse(e.data));
+      });
+      es.addEventListener("telemetry", (e) => {
+        updateTelemetry(JSON.parse(e.data));
+      });
+      es.addEventListener("coach_event", (e) => {
+        appendCoachBubble(JSON.parse(e.data));
+      });
+      es.addEventListener("summary", (e) => {
+        appendSummaryCard(JSON.parse(e.data));
+      });
+    }
+
+    window.addEventListener("DOMContentLoaded", () => {
+      loadDevices();
+      connectStream();
+      syncSessionButton();
+    });
+  </script>
+</body>
+</html>

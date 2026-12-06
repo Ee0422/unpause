@@ -252,7 +252,7 @@ class CoachSession:
             "gaze": True,
             "distress": True,
             "outfit": True,
-            "voice": True,
+            "voice": False,
         }
 
     def _session_out_dir(self) -> tuple[str, str]:

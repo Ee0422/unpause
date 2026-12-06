@@ -48,10 +48,10 @@ python -m audio.eval.record_fixtures --list-devices
 python -m audio.eval.record_fixtures --manifest audio/eval/fixtures/manifest.template.json
 ```
 
-Run the offline `.wav` evaluation matrix across all 6 fixtures:
+Run the offline `.wav` evaluation matrix across all 6 fixtures (strict CPU-only parity):
 
 ```powershell
-python -m audio.eval.run_eval --manifest audio/eval/fixtures/manifest.json --whisper-model tiny.en
+python -m audio.eval.run_eval --manifest audio/eval/fixtures/manifest.json --device cpu
 ```
 
 ---
@@ -60,7 +60,7 @@ python -m audio.eval.run_eval --manifest audio/eval/fixtures/manifest.json --whi
 
 ### Offline `.wav` Replay Demo
 ```powershell
-python -m audio.main --mode replay --wav audio/eval/fixtures/filler_heavy.wav --tts mock --output outputs/audio_features.json
+python -m audio.main --mode replay --wav audio/eval/fixtures/filler_heavy.wav --tts mock --device cpu --output outputs/audio_features.json
 ```
 
 ### Live Microphone Coach (Windows SAPI5 Local TTS + Echo Gate)
@@ -71,11 +71,13 @@ python -m audio.main --list-devices
 
 Start live coaching (`Ctrl+C` or `--duration` stops cleanly and writes `outputs/audio_features.json`):
 ```powershell
-python -m audio.main --mode live --tts sapi --whisper-model tiny.en --output outputs/audio_features.json
+python -m audio.main --mode live --tts sapi --device auto --output outputs/audio_features.json
 ```
 
 Optional flags:
-- `--device <index>` — select a specific microphone device
+- `--device {auto,cpu,cuda}` — compute device tiering (`auto` uses `tiny.en` CPU by default, or `small.en` CUDA if available)
+- `--mic-device <index>` — select a specific microphone input device
+- `--whisper-model <name>` — override Whisper model size
 - `--duration <seconds>` — auto-stop timer for quick demos
 - `--tts {sapi,mock,piper}` — swap offline TTS backend (`--piper-model <path.onnx>` for Piper)
 - `--realtime` — pace `--mode replay` in real time with async STT worker thread
