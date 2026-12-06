@@ -9,9 +9,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     HF_HOME=/app/.cache/hf
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    ca-certificates \
     espeak-ng \
     libgl1 \
     libglib2.0-0 \
+    libportaudio2 \
     libsndfile1 \
     && rm -rf /var/lib/apt/lists/*
 
@@ -26,8 +29,8 @@ COPY video /app/video
 COPY ai /app/ai
 COPY video_bridge /app/video_bridge
 
-# Verify Git LFS model weights are real binaries (not pointer stubs)
-RUN python -c "import os, sys; paths=['/app/video/deepfashion2.onnx', '/app/video/models/face_landmarker.task']; bad=[p for p in paths if not os.path.exists(p) or os.path.getsize(p) < 100000]; sys.exit('Missing/pointer Git LFS weights: ' + ', '.join(bad)) if bad else print('LFS_WEIGHTS_OK')"
+# Ensure Git LFS model weights are real binaries (fetch from GitHub LFS media if Railway cloned pointers)
+RUN python -c "import os, sys, urllib.request; rels=['video/deepfashion2.onnx', 'video/models/face_landmarker.task']; [ (os.makedirs(os.path.dirname('/app/' + r), exist_ok=True), print('Fetching LFS:', r), urllib.request.urlretrieve('https://media.githubusercontent.com/media/Ee0422/unpause/main/' + r, '/app/' + r)) for r in rels if not os.path.exists('/app/' + r) or os.path.getsize('/app/' + r) < 100000 ]; bad=[r for r in rels if not os.path.exists('/app/' + r) or os.path.getsize('/app/' + r) < 100000]; sys.exit('Missing/pointer Git LFS weights: ' + ', '.join(bad)) if bad else print('LFS_WEIGHTS_OK')"
 
 # Pre-warm quantized Kokoro weights, default voice cues, and Whisper STT during build if PREWARM_MODELS=1
 ARG PREWARM_MODELS=1
