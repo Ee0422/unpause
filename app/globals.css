@@ -112,28 +112,11 @@ h3 {
 
 /* ---------- eyebrow ---------- */
 
-.eyebrow {
-  display: inline-flex;
-  align-items: center;
-  gap: 9px;
-  padding: 7px 15px;
-  border: 1px solid var(--hairline);
-  border-radius: 999px;
-  background: var(--card);
-  font-size: 12.5px;
+.section-label {
+  font-size: 17px;
   font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
   color: var(--ink);
-}
-
-.eyebrow::before {
-  content: "";
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--clay);
-  flex: none;
+  margin: 0 0 10px;
 }
 
 /* ---------- buttons ---------- */

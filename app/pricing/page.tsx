@@ -1,4 +1,3 @@
-import Link from "next/link";
 import { CtaBand, FaqItem, SectionHead } from "@/components/ui";
 
 const includes = [
@@ -149,11 +148,6 @@ export default function Pricing() {
             {accessFaqs.map((f) => (
               <FaqItem key={f.q} q={f.q} a={f.a} />
             ))}
-          </div>
-          <div className="button-row">
-            <Link href="/dashboard" className="btn btn-solid">
-              Start practising — free
-            </Link>
           </div>
         </div>
       </section>

@@ -17,7 +17,7 @@ export function SectionHead({
       className="section-head"
       style={center ? { marginLeft: "auto", marginRight: "auto", textAlign: "center" } : undefined}
     >
-      {eyebrow && <span className="eyebrow">{eyebrow}</span>}
+      {eyebrow && <p className="section-label">{eyebrow}</p>}
       <h2>
         <span className="mask-head" data-reveal>
           <span>{title}</span>
