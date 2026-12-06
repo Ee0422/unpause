@@ -38,6 +38,10 @@ REVIEW_MODEL_PREFERENCE = (
 
 DEPRECATED_MODELS = {"gemini-2.5-flash"}
 
+FREE_PRACTICE_MAX_FOLLOWUPS = 6
+ADAPTIVE_MAX_FOLLOWUPS = 1
+FREE_PRACTICE_MAX_CONSECUTIVE_DEPTH = 2
+
 _CACHE_LOCK = threading.Lock()
 _DISCOVERED_MODELS: dict[str, list[str]] = {}
 
@@ -652,15 +656,141 @@ def _last_words(text: str, n: int = 12) -> str:
     return ("…" if len(words) > n else "") + " ".join(words[-n:])
 
 
+def _normalize_session_mode(mode: str | None) -> str:
+    return "free" if str(mode or "").strip().lower() == "free" else "adaptive"
+
+
+def _can_ask_followup(session_mode: str, is_followup: bool, followup_index: int) -> bool:
+    mode = _normalize_session_mode(session_mode)
+    if not is_followup:
+        return (FREE_PRACTICE_MAX_FOLLOWUPS > 0) if mode == "free" else (ADAPTIVE_MAX_FOLLOWUPS > 0)
+    idx = max(0, int(followup_index or 0))
+    if mode == "adaptive":
+        return (idx + 1) < ADAPTIVE_MAX_FOLLOWUPS
+    return (idx + 1) < FREE_PRACTICE_MAX_FOLLOWUPS
+
+
+def _extract_answered_followups(turn: dict[str, Any]) -> list[dict[str, Any]]:
+    raw_list = turn.get("followups")
+    if isinstance(raw_list, list):
+        ordered = sorted(
+            enumerate(raw_list),
+            key=lambda pair: int(pair[1].get("followup_index", pair[0])) if isinstance(pair[1], dict) else pair[0],
+        )
+        out: list[dict[str, Any]] = []
+        for idx, item in ordered:
+            if not isinstance(item, dict):
+                continue
+            ans = str(item.get("answer_text") or "").strip()
+            if not ans:
+                continue
+            out.append(
+                {
+                    "followup_index": int(item.get("followup_index", idx)),
+                    "question": str(item.get("question") or "").strip(),
+                    "answer_text": ans,
+                    "delivery": item.get("delivery") if isinstance(item.get("delivery"), dict) else {},
+                    "feedback": item.get("feedback") if isinstance(item.get("feedback"), dict) else {},
+                }
+            )
+        return out
+
+    legacy_ans = str(turn.get("followup_answer") or "").strip()
+    if legacy_ans:
+        return [
+            {
+                "followup_index": 0,
+                "question": str(turn.get("followup_question") or "").strip(),
+                "answer_text": legacy_ans,
+                "delivery": turn.get("followup_delivery") if isinstance(turn.get("followup_delivery"), dict) else {},
+                "feedback": turn.get("followup_feedback") if isinstance(turn.get("followup_feedback"), dict) else {},
+            }
+        ]
+    return []
+
+
+def _build_tags(answer_text: str, delivery: dict[str, Any]) -> list[str]:
+    ans = (answer_text or "").strip()
+    deliv = delivery or {}
+    tags: list[str] = []
+    if len(ans.split()) >= 25:
+        tags.append("Full response")
+    elif ans:
+        tags.append("Brief response")
+    if deliv.get("wpm"):
+        w = round(float(deliv["wpm"]))
+        tags.append("Rushed pace" if w > 180 else ("Slow pace" if w < 105 else "Steady pace"))
+    if deliv.get("eye_contact_pct") is not None:
+        tags.append("Steady eye contact" if deliv["eye_contact_pct"] >= 80 else "Drifted off-camera")
+    return tags[:3]
+
+
+def _asked_question_keys(question: str, thread_history: list[dict[str, Any]] | None) -> set[str]:
+    keys = {_norm_key(question)} if _norm_key(question) else set()
+    for entry in thread_history or []:
+        if not isinstance(entry, dict):
+            continue
+        k = _norm_key(str(entry.get("question") or ""))
+        if k:
+            keys.add(k)
+    return keys
+
+
+def _pick_fallback_followup(
+    *,
+    question: str,
+    answer_text: str,
+    has_numbers: bool,
+    session_mode: str,
+    followup_index: int,
+    thread_history: list[dict[str, Any]] | None,
+) -> str:
+    asked = _asked_question_keys(question, thread_history)
+    opening_ans = ""
+    if thread_history and isinstance(thread_history[0], dict):
+        opening_ans = str(thread_history[0].get("answer_text") or "").strip()
+
+    opening_words = re.findall(r"[a-zA-Z0-9'-]+", opening_ans)
+    snippet = " ".join(opening_words[:4]) if len(opening_words) >= 3 else ""
+
+    candidates: list[str] = []
+    if not has_numbers:
+        candidates.append("What specifically changed or improved as a result of what you did?")
+    candidates.extend(
+        [
+            "What was the toughest trade-off in that situation, and why did you choose that path?",
+            (
+                f"Earlier you mentioned “{snippet}” — what part of that did you personally own?"
+                if snippet and _normalize_session_mode(session_mode) == "free" and followup_index >= 1
+                else "What part of that work did you personally own from start to finish?"
+            ),
+            "How did you verify that your solution actually held up under real constraints?",
+            "If you were tackling that same problem again today, what would you do differently?",
+            "Who pushed back or had concerns about your approach, and how did you handle it?",
+            "What was the biggest risk you noticed early, and how did you mitigate it?",
+            "Walk me through the concrete before-and-after impact in one sentence.",
+        ]
+    )
+    for cand in candidates:
+        if _norm_key(cand) not in asked:
+            return cand
+    return f"What measurable outcome or lesson stands out most from step {int(followup_index) + 2}?"
+
+
 def _fallback_evaluate_fast(
     question: str,
     answer_text: str,
     delivery: dict[str, Any],
     is_followup: bool,
+    *,
+    session_mode: str = "adaptive",
+    followup_index: int = 0,
+    thread_history: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     words = re.findall(r"[a-zA-Z0-9']+", answer_text or "")
     wc = len(words)
     has_numbers = bool(re.search(r"\b\d+(?:%|\s*(?:ms|s|x|k|m|days|weeks|users|people))?", answer_text or "", re.I))
+    allow_followup = _can_ask_followup(session_mode, is_followup, followup_index)
 
     if wc == 0:
         return {
@@ -684,7 +814,18 @@ def _fallback_evaluate_fast(
         }
 
     if wc < 8:
-        followup = "" if is_followup else "Could you walk through a concrete example with the result?"
+        followup = (
+            _pick_fallback_followup(
+                question=question,
+                answer_text=answer_text,
+                has_numbers=has_numbers,
+                session_mode=session_mode,
+                followup_index=followup_index,
+                thread_history=thread_history,
+            )
+            if allow_followup
+            else ""
+        )
         issue = _issue(
             answer_text.strip(),
             problem=f"That was only {wc} words — not enough to show what you personally did.",
@@ -740,13 +881,18 @@ def _fallback_evaluate_fast(
     else:
         headline = "Good substance — fix the delivery"
 
-    followup = ""
-    if not is_followup:
-        followup = (
-            "What specifically changed or improved as a result of what you did?"
-            if not has_numbers
-            else "What was the toughest trade-off in that situation, and why did you choose that path?"
+    followup = (
+        _pick_fallback_followup(
+            question=question,
+            answer_text=answer_text,
+            has_numbers=has_numbers,
+            session_mode=session_mode,
+            followup_index=followup_index,
+            thread_history=thread_history,
         )
+        if allow_followup
+        else ""
+    )
 
     spoken = f"{issues[0]['problem']} {issues[0]['solution_points'][0]}"
 
@@ -872,34 +1018,91 @@ def _strip_followup_from_spoken(spoken: str, followup: str) -> str:
     return cleaned
 
 
+def _format_thread_history(thread_history: list[dict[str, Any]] | None) -> str:
+    if not thread_history:
+        return ""
+    lines: list[str] = []
+    asked: list[str] = []
+    for idx, item in enumerate(thread_history):
+        if not isinstance(item, dict):
+            continue
+        q = " ".join(str(item.get("question") or "").split()).strip()
+        a = " ".join(str(item.get("answer_text") or "").split()).strip()
+        label = "Opening Pitch" if idx == 0 else f"Follow-up {idx}"
+        if q:
+            asked.append(q)
+        if q or a:
+            lines.append(f"- {label} Q: {q}\n  {label} A: {a[:500]}")
+    if not lines:
+        return ""
+    asked_block = "\n".join(f"  * {q}" for q in asked)
+    return (
+        "Conversation so far in this thread:\n"
+        + "\n".join(lines)
+        + ("\nAlready asked (do NOT repeat or paraphrase):\n" + asked_block if asked_block else "")
+        + "\n\n"
+    )
+
+
 def evaluate_answer_fast(
     question: str,
     answer_text: str,
     delivery: dict[str, Any] | None = None,
     role: str = "",
     is_followup: bool = False,
+    session_mode: str = "adaptive",
+    followup_index: int = 0,
+    thread_history: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Return instant, quote-anchored feedback (content from the model, delivery from measurements) + 1 follow-up."""
+    """Return instant, quote-anchored feedback (content from the model, delivery from measurements) + follow-up."""
+    mode = _normalize_session_mode(session_mode)
+    allow_followup = _can_ask_followup(mode, is_followup, followup_index)
     deliv = delivery or {}
     text = (answer_text or "").strip()
     words = re.findall(r"[a-zA-Z0-9']+", text)
-    fallback = _fallback_evaluate_fast(question, text, deliv, is_followup=is_followup)
+    fallback = _fallback_evaluate_fast(
+        question,
+        text,
+        deliv,
+        is_followup=is_followup,
+        session_mode=mode,
+        followup_index=followup_index,
+        thread_history=thread_history,
+    )
     if len(words) < 6:
         return fallback
 
-    followup_rule = (
-        'Set "followup_question" to "". '
-        'For "spoken_response", write 1-2 short direct spoken sentences (max 30 words total, plain prose only) '
-        'naming the #1 content fix and what to say instead.'
-        if is_followup
-        else 'Set "followup_question" to 1 sharp, natural follow-up question probing a specific claim, gap, or missing outcome in their exact answer (under 22 words). '
-        'For "spoken_response", write 1-2 short natural spoken sentences (max 30 words total, plain prose only) naming the #1 fix and what to say instead — '
-        'do NOT include, ask, or repeat the follow-up question inside "spoken_response".'
-    )
+    thread_block = _format_thread_history(thread_history) if mode == "free" else ""
+
+    if not allow_followup:
+        followup_rule = (
+            'Set "followup_question" to "". '
+            'For "spoken_response", write 1-2 short direct spoken sentences (max 30 words total, plain prose only) '
+            "naming the #1 content fix and what to say instead."
+        )
+    elif mode == "free":
+        followup_rule = (
+            'Set "followup_question" to 1 sharp, natural spoken follow-up question (under 24 words) using a '
+            "depth-then-breadth strategy:\n"
+            f"- Depth: Probe 1 level deeper into their MOST RECENT answer ONLY if it left a concrete gap, vague claim, "
+            f"or missing outcome — NEVER exceed {FREE_PRACTICE_MAX_CONSECUTIVE_DEPTH} consecutive deep probes on the same sub-topic.\n"
+            "- Breadth: Otherwise pivot to the next untouched point or claim from their Opening Pitch, starting with a brief "
+            '2-5 word reminder quote (e.g., "Earlier you mentioned [X] — ...") so they do not have to remember earlier wording.\n'
+            "- Never repeat or closely paraphrase any question already asked above.\n"
+            'For "spoken_response", write 1-2 short natural spoken sentences (max 30 words total, plain prose only) '
+            'naming the #1 fix and what to say instead — do NOT include, ask, or repeat "followup_question" inside "spoken_response".'
+        )
+    else:
+        followup_rule = (
+            'Set "followup_question" to 1 sharp, natural follow-up question probing a specific claim, gap, or missing outcome in their exact answer (under 22 words). '
+            'For "spoken_response", write 1-2 short natural spoken sentences (max 30 words total, plain prose only) naming the #1 fix and what to say instead — '
+            'do NOT include, ask, or repeat the follow-up question inside "spoken_response".'
+        )
 
     prompt = (
         "You are a direct 1-on-1 interview coach giving concise feedback right after a candidate finishes one answer.\n"
         f"Role: {role or 'General interview'}\n"
+        f"{thread_block}"
         f"Question asked: {question}\n"
         f"Candidate spoken answer (live transcript, fillers included): {text[:1400]}\n\n"
         "Find the 1-2 most important CONTENT problems (not answering the question, no clear result, vague claim, "
@@ -928,9 +1131,16 @@ def evaluate_answer_fast(
     if d_issue:
         issues.append(d_issue)
 
-    followup_out = (
-        "" if is_followup else str(parsed.get("followup_question") or fallback["followup_question"]).strip()
-    )
+    if not allow_followup:
+        followup_out = ""
+    else:
+        candidate_fu = " ".join(str(parsed.get("followup_question") or "").split()).strip()
+        asked_keys = _asked_question_keys(question, thread_history)
+        if not candidate_fu or _norm_key(candidate_fu) in asked_keys:
+            followup_out = fallback["followup_question"]
+        else:
+            followup_out = candidate_fu
+
     spoken_out = _strip_followup_from_spoken(
         str(parsed.get("spoken_response") or "").strip(),
         followup_out,
@@ -959,6 +1169,12 @@ def _session_filler_priority(turns: list[dict[str, Any]]) -> tuple[str, str] | N
             totals[w] = totals.get(w, 0) + int(n)
         if not example and deliv.get("filler_example"):
             example = str(deliv["filler_example"])
+        for fu in _extract_answered_followups(t):
+            fu_deliv = fu.get("delivery") or {}
+            for w, n in (fu_deliv.get("filler_breakdown") or {}).items():
+                totals[w] = totals.get(w, 0) + int(n)
+            if not example and fu_deliv.get("filler_example"):
+                example = str(fu_deliv["filler_example"])
     if not totals:
         return None
     word, n = max(totals.items(), key=lambda kv: kv[1])
@@ -974,35 +1190,62 @@ def _fallback_debrief(
     turns: list[dict[str, Any]],
     audio_summary: dict[str, Any] | None,
     video_review: dict[str, Any] | None,
+    session_mode: str = "adaptive",
 ) -> dict[str, Any]:
+    mode = _normalize_session_mode(session_mode)
     per_q: list[dict[str, Any]] = []
     for t in turns:
         fb = t.get("feedback") or {}
         ans = (t.get("answer_text") or "").strip()
         deliv = t.get("delivery") or {}
-        tags: list[str] = []
-        if len(ans.split()) >= 25:
-            tags.append("Full response")
-        elif ans:
-            tags.append("Brief response")
-        if deliv.get("wpm"):
-            w = round(float(deliv["wpm"]))
-            tags.append("Rushed pace" if w > 180 else ("Slow pace" if w < 105 else "Steady pace"))
-        if deliv.get("eye_contact_pct") is not None:
-            tags.append("Steady eye contact" if deliv["eye_contact_pct"] >= 80 else "Drifted off-camera")
-        issues = list(fb.get("issues") or [])
-        fu_fb = t.get("followup_feedback") or {}
-        for extra in fu_fb.get("issues") or []:
-            if len(issues) >= 4:
-                break
-            issues.append(extra)
+        tags = _build_tags(ans, deliv)
+        issues = _clean_issues(fb.get("issues"), ans, limit=3, max_points=3) if ans else list(fb.get("issues") or [])
+
+        answered_fus = _extract_answered_followups(t)
+        fu_items: list[dict[str, Any]] = []
+        for fu in answered_fus:
+            fu_ans = fu["answer_text"]
+            fu_deliv = fu.get("delivery") or {}
+            fu_fb = fu.get("feedback") or {}
+            fu_issues = _clean_issues(fu_fb.get("issues"), fu_ans, limit=3, max_points=3)
+            if not fu_issues:
+                fu_eval = _fallback_evaluate_fast(
+                    fu["question"],
+                    fu_ans,
+                    fu_deliv,
+                    is_followup=True,
+                    session_mode=mode,
+                    followup_index=int(fu.get("followup_index", 0)),
+                )
+                fu_issues = _clean_issues(fu_eval.get("issues"), fu_ans, limit=3, max_points=3) or list(
+                    fu_eval.get("issues") or []
+                )
+            fu_items.append(
+                {
+                    "question": fu["question"],
+                    "answer_text": fu_ans,
+                    "tags": _build_tags(fu_ans, fu_deliv),
+                    "issues": fu_issues,
+                    "what_was_missing": str(
+                        fu_fb.get("to_sharpen")
+                        or (fu_issues[0]["fix"] if fu_issues else "Include one specific outcome or number.")
+                    ).strip(),
+                    "stronger_rewrite": (
+                        "Answer the follow-up directly in sentence one, add the exact trade-off or decision you owned, and close with the measurable outcome."
+                        if fu_ans
+                        else ""
+                    ),
+                }
+            )
+
         per_q.append(
             {
                 "question": t.get("question", ""),
                 "answer_text": ans,
-                "followup_question": t.get("followup_question", ""),
-                "followup_answer": t.get("followup_answer", ""),
-                "tags": tags[:3],
+                "followup_question": fu_items[0]["question"] if fu_items else "",
+                "followup_answer": fu_items[0]["answer_text"] if fu_items else "",
+                "followups": fu_items,
+                "tags": tags,
                 "issues": issues,
                 "what_worked": fb.get("what_worked") or "",
                 "what_was_missing": fb.get("to_sharpen") or "Include one specific outcome or number.",
@@ -1033,11 +1276,20 @@ def _fallback_debrief(
         or "Lead every answer with your result in one sentence, then back it up with what you personally did."
     )
     return {
+        "session_mode": mode,
         "overall_impression": overall,
         "strengths": strengths[:2] or ["Completed a full spoken practice session."],
         "priorities": priorities[:3]
         or ["Open each answer with the result in one sentence (“I cut X from A to B”), then explain how."],
         "per_question": per_q,
+    }
+
+
+def _compact_delivery(deliv: dict[str, Any]) -> dict[str, Any]:
+    return {
+        k: deliv[k]
+        for k in ("wpm", "fillers_count", "filler_breakdown", "filler_example", "longest_pause_ms", "eye_contact_pct")
+        if deliv.get(k) not in (None, "", {})
     }
 
 
@@ -1047,26 +1299,31 @@ def build_full_debrief(
     resume_text: str = "",
     audio_summary: dict[str, Any] | None = None,
     video_review: dict[str, Any] | None = None,
+    session_mode: str = "adaptive",
 ) -> dict[str, Any]:
-    """Post-interview debrief: quote-anchored problems per question, concrete priorities, and rewrites."""
-    fallback = _fallback_debrief(turns, audio_summary, video_review)
+    """Post-interview debrief: quote-anchored problems per question and per follow-up, priorities, and rewrites."""
+    mode = _normalize_session_mode(session_mode)
+    fallback = _fallback_debrief(turns, audio_summary, video_review, session_mode=mode)
     if not turns:
         return fallback
 
     compact_turns = []
     for t in turns[:6]:
         deliv = t.get("delivery") or {}
+        answered_fus = _extract_answered_followups(t)
         compact_turns.append(
             {
                 "question": t.get("question", ""),
                 "answer": (t.get("answer_text") or "")[:900],
-                "followup_question": t.get("followup_question", ""),
-                "followup_answer": (t.get("followup_answer") or "")[:600],
-                "delivery": {
-                    k: deliv[k]
-                    for k in ("wpm", "fillers_count", "filler_breakdown", "filler_example", "longest_pause_ms", "eye_contact_pct")
-                    if deliv.get(k) not in (None, "", {})
-                },
+                "delivery": _compact_delivery(deliv),
+                "followups": [
+                    {
+                        "question": fu["question"],
+                        "answer": fu["answer_text"][:600],
+                        "delivery": _compact_delivery(fu.get("delivery") or {}),
+                    }
+                    for fu in answered_fus
+                ],
             }
         )
 
@@ -1077,14 +1334,19 @@ def build_full_debrief(
     prompt = (
         "You are a senior hiring manager writing a direct post-interview debrief whose only job is to help the "
         "candidate fix their mistakes next time.\n"
+        f"Session mode: {mode}\n"
         f"Role/topic: {role or 'General interview'}\n"
         f"Resume notes: {resume_text[:600] if resume_text else 'None'}\n"
         f"Audio scores (0-100): {json.dumps({k: round(sc[k]) for k in ('overall_score_0_100', 'fluency_score_0_100', 'pace_score_0_100', 'steadiness_score_0_100', 'clarity_score_0_100') if k in sc})}\n"
         f"Camera presence: {json.dumps({k: v_stats[k] for k in ('eye_contact_pct', 'composed_pct') if v_stats.get(k) is not None})}\n"
-        f"Q&A turns:\n{json.dumps(compact_turns)}\n\n"
-        "For each Q&A turn give up to 3 detailed issues (content AND delivery) following these rules:\n"
+        f"Q&A turns (each turn has a parent answer and an optional ordered list of answered followups):\n{json.dumps(compact_turns)}\n\n"
+        "For each Q&A turn AND separately for each item in its 'followups' array, give up to 3 detailed issues "
+        "(content AND delivery) following these rules:\n"
         + DEBRIEF_ISSUE_RULES
-        + "For each turn also write 'stronger_rewrite': how THEIR OWN story would sound fixed, 3-4 sentences, result first "
+        + "CRITICAL ISOLATION RULE: Parent turn 'issues' and 'stronger_rewrite' must ONLY quote and fix the parent 'answer'. "
+        "Each follow-up's 'issues' and 'stronger_rewrite' must ONLY quote and fix THAT follow-up's 'answer' "
+        "(grounded in established context, never inventing facts, companies, tools, or metrics).\n"
+        + "For each turn (and each answered follow-up) write 'stronger_rewrite': how THEIR OWN story/answer would sound fixed, 3-4 sentences, result first "
         "(never invent companies, tools, technical terms, or metrics they did not mention; use [your number] or [specific detail]; '' if the answer was empty).\n"
         "'priorities': up to 3 habits to change next interview, most important first. Each one sentence pattern: "
         "the habit, one real quoted moment from their answers where it happened, and the exact replacement. "
@@ -1095,17 +1357,48 @@ def build_full_debrief(
         '"strengths": ["up to 2 short highlights"], '
         '"priorities": ["..."], '
         '"per_question": [{"tags": ["2-3 short tags"], "issues": [{"quote": "...", "problem": "...", "problem_points": ["..."], "solution_points": ["..."]}], '
-        '"what_was_missing": "1 sentence", "stronger_rewrite": "..."}]}'
+        '"what_was_missing": "1 sentence", "stronger_rewrite": "...", '
+        '"followups": [{"tags": ["2-3 short tags"], "issues": [{"quote": "...", "problem": "...", "problem_points": ["..."], "solution_points": ["..."]}], '
+        '"what_was_missing": "1 sentence", "stronger_rewrite": "..."}]}]}'
     )
 
-    parsed = _call_gemini_json(prompt, tier="review", timeout_s=24.0, max_output_tokens=2600)
+    parsed = _call_gemini_json(prompt, tier="review", timeout_s=24.0, max_output_tokens=3400)
     if isinstance(parsed, dict) and parsed.get("overall_impression"):
         pq_raw = parsed.get("per_question")
         merged_pq: list[dict[str, Any]] = []
         for idx, base_item in enumerate(fallback["per_question"]):
             ai_item = pq_raw[idx] if isinstance(pq_raw, list) and idx < len(pq_raw) and isinstance(pq_raw[idx], dict) else {}
-            full_answer = f"{base_item['answer_text']} {base_item.get('followup_answer') or ''}"
-            ai_issues = _clean_issues(ai_item.get("issues"), full_answer, limit=3, max_points=3)
+            ai_issues = _clean_issues(ai_item.get("issues"), base_item["answer_text"], limit=3, max_points=3)
+
+            ai_fus_raw = ai_item.get("followups")
+            merged_fus: list[dict[str, Any]] = []
+            for f_idx, base_fu in enumerate(base_item.get("followups") or []):
+                ai_fu = (
+                    ai_fus_raw[f_idx]
+                    if isinstance(ai_fus_raw, list) and f_idx < len(ai_fus_raw) and isinstance(ai_fus_raw[f_idx], dict)
+                    else {}
+                )
+                ai_fu_issues = _clean_issues(ai_fu.get("issues"), base_fu["answer_text"], limit=3, max_points=3)
+                merged_fus.append(
+                    {
+                        **base_fu,
+                        "tags": [
+                            str(x).strip()
+                            for x in (ai_fu.get("tags") or base_fu["tags"])[:3]
+                            if str(x).strip()
+                        ],
+                        "issues": ai_fu_issues or base_fu["issues"],
+                        "what_was_missing": str(
+                            ai_fu.get("what_was_missing") or base_fu["what_was_missing"]
+                        ).strip(),
+                        "stronger_rewrite": str(
+                            ai_fu["stronger_rewrite"]
+                            if ai_fu.get("stronger_rewrite") is not None
+                            else base_fu["stronger_rewrite"]
+                        ).strip(),
+                    }
+                )
+
             merged_pq.append(
                 {
                     **base_item,
@@ -1117,6 +1410,7 @@ def build_full_debrief(
                         if ai_item.get("stronger_rewrite") is not None
                         else base_item["stronger_rewrite"]
                     ).strip(),
+                    "followups": merged_fus,
                 }
             )
         priorities = [str(p).strip() for p in (parsed.get("priorities") or [])[:3] if str(p).strip()]
@@ -1124,6 +1418,7 @@ def build_full_debrief(
         if filler_p and not any(re.search(rf"{re.escape(filler_p[0])}", p, re.I) for p in priorities):
             priorities = [filler_p[1]] + priorities
         return {
+            "session_mode": mode,
             "overall_impression": str(parsed["overall_impression"]).strip(),
             "strengths": [str(s).strip() for s in (parsed.get("strengths") or fallback["strengths"])[:2] if str(s).strip()],
             "priorities": priorities[:3] or fallback["priorities"],

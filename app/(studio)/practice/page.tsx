@@ -229,6 +229,7 @@ export default function PracticeRoom() {
   const [questions, setQuestions] = useState<string[]>(fallbackQuestions);
   const [qIndex, setQIndex] = useState(0);
   const [isFollowup, setIsFollowup] = useState(false);
+  const [followupIndex, setFollowupIndex] = useState(0);
   const [activeQuestion, setActiveQuestion] = useState(fallbackQuestions[0]);
   const [turnStage, setTurnStage] = useState<TurnStage>("answering");
   const [turnFeedback, setTurnFeedback] = useState<TurnFeedback | null>(null);
@@ -519,10 +520,12 @@ export default function PracticeRoom() {
   };
 
   const beginTurn = useCallback(
-    async (question: string, followupFlag: boolean, idx: number) => {
+    async (question: string, followupFlag: boolean, idx: number, fuIdx = 0) => {
       const token = ++turnTokenRef.current;
+      const effectiveFuIdx = followupFlag ? fuIdx : 0;
       setActiveQuestion(question);
       setIsFollowup(followupFlag);
+      setFollowupIndex(effectiveFuIdx);
       setTurnFeedback(null);
       setTurnDelivery(null);
       setSpeechCaption(null);
@@ -542,7 +545,7 @@ export default function PracticeRoom() {
       micRef.current?.setListening(false);
 
       // 1. Interviewer asks. The mic stays closed until the question has been spoken.
-      if (mode === "adaptive" && interviewerVoice && question.trim()) {
+      if ((mode === "adaptive" || followupFlag) && interviewerVoice && question.trim()) {
         setTurnStage("asking");
         await playerRef.current?.speak(question, voiceIdRef.current, sessionIdRef.current, {
           interrupt: true,
@@ -561,9 +564,12 @@ export default function PracticeRoom() {
           question,
           is_followup: followupFlag,
           turn_index: idx,
+          followup_index: effectiveFuIdx,
           segment:
             mode === "free"
-              ? "Free practice"
+              ? followupFlag
+                ? `Free practice · Follow-up ${effectiveFuIdx + 1}`
+                : "Free practice · Opening pitch"
               : followupFlag
                 ? `Follow-up ${idx + 1}`
                 : `Question ${idx + 1}`,
@@ -648,6 +654,7 @@ export default function PracticeRoom() {
           "X-Session-Id": sessionIdRef.current,
         },
         body: JSON.stringify({
+          mode,
           audio_enabled: true,
           audio_mode: "browser",
           tts: voiceIdRef.current,
@@ -656,7 +663,7 @@ export default function PracticeRoom() {
           spoken_delivery_cues: spokenDeliveryCues,
           cue_timing: cueTiming,
           video_enabled: cameraEnabled,
-          segment: mode === "free" ? "Free practice" : "Question 1",
+          segment: mode === "free" ? "Free practice · Opening pitch" : "Question 1",
           context: role,
           resume_text: resumeText,
           key_terms: keyTerms,
@@ -679,6 +686,7 @@ export default function PracticeRoom() {
 
       setQuestions(plannedQuestions);
       setQIndex(0);
+      setFollowupIndex(0);
       phaseRef.current = "live";
       setPhase("live");
       const firstQ =
@@ -688,7 +696,7 @@ export default function PracticeRoom() {
             : "Speak freely as if answering an interviewer — share your background or a recent project."
           : plannedQuestions[0];
       // Not awaited: the first question is spoken while the room is already live.
-      void beginTurn(firstQ, false, 0);
+      void beginTurn(firstQ, false, 0, 0);
     } catch {
       micRef.current?.stop();
       setStartError("Could not start the interview right now.");
@@ -716,6 +724,7 @@ export default function PracticeRoom() {
           question: activeQuestion,
           is_followup: isFollowup,
           turn_index: qIndex,
+          followup_index: isFollowup ? followupIndex : 0,
         }),
       });
       const data = await res.json();
@@ -755,7 +764,7 @@ export default function PracticeRoom() {
       const data = await res.json();
       if (data?.ok) {
         const nextSummary: SessionSummary = {
-          debrief: data.debrief ?? null,
+          debrief: data.debrief ? { ...data.debrief, session_mode: data.debrief.session_mode ?? mode } : null,
           audio: data.audio ?? null,
           review: data.review ?? null,
         };
@@ -798,6 +807,7 @@ export default function PracticeRoom() {
     setQIndex(0);
     setSeconds(0);
     setIsFollowup(false);
+    setFollowupIndex(0);
     setTurnFeedback(null);
     setTurnDelivery(null);
     setAudioState(null);
@@ -817,13 +827,19 @@ export default function PracticeRoom() {
   const segmentLabel =
     phase === "live"
       ? mode === "free"
-        ? "Free practice"
+        ? isFollowup
+          ? `Free practice · Follow-up ${followupIndex + 1}`
+          : "Free practice · Opening pitch"
         : isFollowup
           ? `Follow-up ${qIndex + 1}`
           : `Question ${qIndex + 1}`
       : "Practice";
 
   const hasMoreQuestions = mode === "adaptive" && qIndex < questions.length - 1;
+  const canAnswerFollowup =
+    Boolean(turnFeedback && !turnFeedback.no_speech && turnFeedback.followup_question) &&
+    (mode === "free" || !isFollowup);
+  const nextFollowupIndex = isFollowup ? followupIndex + 1 : 0;
   const words =
     phase === "live"
       ? (audioState?.transcript?.turn_words ?? audioState?.transcript?.recent_words ?? [])
@@ -1229,7 +1245,9 @@ export default function PracticeRoom() {
             <div className="st-turn-bar">
               <span className="room-clock">
                 {mode === "free"
-                  ? "Free practice"
+                  ? isFollowup
+                    ? `Free practice · Follow-up ${followupIndex + 1}`
+                    : "Free practice · Opening pitch"
                   : isFollowup
                     ? `Follow-up · Question ${qIndex + 1}`
                     : `Question ${qIndex + 1} of ${questions.length}`}
@@ -1247,7 +1265,7 @@ export default function PracticeRoom() {
                     Skip voice
                   </button>
                 )}
-                {interviewerVoice && mode === "adaptive" && turnStage === "answering" && (
+                {interviewerVoice && (mode === "adaptive" || isFollowup) && turnStage === "answering" && (
                   <button
                     type="button"
                     className="st-text-btn"
@@ -1418,9 +1436,11 @@ export default function PracticeRoom() {
                   }
                 />
 
-                {!isFollowup && turnFeedback.followup_question && (
+                {canAnswerFollowup && (
                   <div className="followup-card" style={{ marginTop: 14, padding: "14px 18px" }}>
-                    <div className="fw-label">Interviewer follow-up</div>
+                    <div className="fw-label">
+                      {mode === "free" ? `Follow-up ${nextFollowupIndex + 1}` : "Interviewer follow-up"}
+                    </div>
                     <p style={{ fontSize: 15.5 }}>{turnFeedback.followup_question}</p>
                   </div>
                 )}
@@ -1430,15 +1450,17 @@ export default function PracticeRoom() {
                     <button
                       type="button"
                       className="btn btn-solid"
-                      onClick={() => beginTurn(activeQuestion, isFollowup, qIndex)}
+                      onClick={() => beginTurn(activeQuestion, isFollowup, qIndex, followupIndex)}
                     >
                       Try that again
                     </button>
-                  ) : !isFollowup && turnFeedback.followup_question ? (
+                  ) : canAnswerFollowup ? (
                     <button
                       type="button"
                       className="btn btn-solid"
-                      onClick={() => beginTurn(turnFeedback.followup_question, true, qIndex)}
+                      onClick={() =>
+                        beginTurn(turnFeedback.followup_question, true, qIndex, nextFollowupIndex)
+                      }
                     >
                       Answer follow-up
                     </button>
@@ -1449,7 +1471,7 @@ export default function PracticeRoom() {
                       onClick={() => {
                         const next = qIndex + 1;
                         setQIndex(next);
-                        beginTurn(questions[next], false, next);
+                        beginTurn(questions[next], false, next, 0);
                       }}
                     >
                       Next question
@@ -1469,26 +1491,36 @@ export default function PracticeRoom() {
                     <button
                       type="button"
                       className="btn btn-ghost"
-                      onClick={() => beginTurn(activeQuestion, isFollowup, qIndex)}
+                      onClick={() => beginTurn(activeQuestion, isFollowup, qIndex, followupIndex)}
                     >
                       Try that again
                     </button>
                   )}
 
-                  {(turnFeedback.no_speech || (!isFollowup && turnFeedback.followup_question)) &&
-                    hasMoreQuestions && (
-                      <button
-                        type="button"
-                        className="st-text-btn"
-                        onClick={() => {
-                          const next = qIndex + 1;
-                          setQIndex(next);
-                          beginTurn(questions[next], false, next);
-                        }}
-                      >
-                        Skip to next question
-                      </button>
-                    )}
+                  {mode === "free" && (turnFeedback.no_speech || canAnswerFollowup) && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      onClick={finishAndDebrief}
+                      disabled={finishing}
+                    >
+                      {finishing ? "Writing debrief…" : "Finish & read debrief"}
+                    </button>
+                  )}
+
+                  {(turnFeedback.no_speech || canAnswerFollowup) && hasMoreQuestions && (
+                    <button
+                      type="button"
+                      className="st-text-btn"
+                      onClick={() => {
+                        const next = qIndex + 1;
+                        setQIndex(next);
+                        beginTurn(questions[next], false, next, 0);
+                      }}
+                    >
+                      Skip to next question
+                    </button>
+                  )}
 
                   {interviewerVoice && turnFeedback.spoken_response && (
                     <button
@@ -1507,7 +1539,7 @@ export default function PracticeRoom() {
                     </button>
                   )}
 
-                  {!isFollowup && activeQuestion.trim() && (
+                  {activeQuestion.trim() && (
                     <button
                       type="button"
                       className={`qb-star${bookmarkedActive ? " active" : ""}`}

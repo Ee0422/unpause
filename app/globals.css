@@ -2219,6 +2219,33 @@ main {
   color: var(--ink);
 }
 
+.st-fu-list {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px dashed var(--hairline);
+  display: grid;
+  gap: 14px;
+}
+
+.st-fu-item {
+  padding: 14px 16px;
+  border-radius: var(--r-small);
+  background: var(--paper-2);
+  border-left: 2.5px solid var(--teal);
+}
+
+.st-fu-head {
+  margin-bottom: 8px;
+}
+
+.st-fu-title {
+  font-family: var(--font-serif), Georgia, serif;
+  font-style: italic;
+  font-size: 16.5px;
+  line-height: 1.4;
+  color: var(--ink);
+}
+
 .st-rewrite-box {
   margin-top: 14px;
   padding: 14px 16px;
