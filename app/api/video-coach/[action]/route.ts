@@ -87,14 +87,15 @@ async function forward(method: "GET" | "POST", targetPath: string, req?: NextReq
       cache: "no-store",
       signal: AbortSignal.timeout(
         targetPath === "/health"
-          ? 4000
-          : targetPath === "/session/end" ||
+          ? 20000
+          : targetPath === "/session/start" ||
+              targetPath === "/session/end" ||
               targetPath === "/interview/plan" ||
               targetPath === "/interview/turn-finish"
-            ? 30000
+            ? 55000
             : targetPath === "/tts"
-              ? 25000
-              : 15000
+              ? 35000
+              : 20000
       ),
     });
 
