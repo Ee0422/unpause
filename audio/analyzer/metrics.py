@@ -52,10 +52,13 @@ class RollingAnalyzer:
         window_ms: int = 8000,
         clarity_word_conf_fail: float = 0.50,
         clarity_word_conf_optimal: float = 0.75,
+        trailing_lookahead_ms: int = 0,
     ) -> None:
         self.window_ms = int(window_ms)
         self.clarity_word_conf_fail = float(clarity_word_conf_fail)
         self.clarity_word_conf_optimal = float(clarity_word_conf_optimal)
+        self.trailing_lookahead_ms = max(0, int(trailing_lookahead_ms))
+        self._turn_start_ms: int = 0
         self._compute_times_ms: list[float] = []
         self._last_compute_ms = 0.0
 
@@ -67,7 +70,12 @@ class RollingAnalyzer:
     def compute_times_ms(self) -> list[float]:
         return self._compute_times_ms
 
+    def set_turn_start(self, start_ms: int) -> None:
+        """Mark the active answer turn boundary so pre-turn silence/words are excluded from pace."""
+        self._turn_start_ms = max(0, int(start_ms))
+
     def reset(self) -> None:
+        self._turn_start_ms = 0
         self._compute_times_ms.clear()
         self._last_compute_ms = 0.0
 
@@ -104,22 +112,55 @@ class RollingAnalyzer:
         )
 
         effective_s = max(ungated_window_ms / 1000.0, 1.0)
-        words = transcript.words
+
+        turn_start = self._turn_start_ms
+        turn_active_in_window = 0 < turn_start <= t_ms and turn_start > win_start
+        eff_win_start = turn_start if turn_active_in_window else win_start
+        pace_words = (
+            tuple(w for w in transcript.words if w.end_ms >= eff_win_start)
+            if turn_active_in_window
+            else transcript.words
+        )
+        pace_word_count = len(pace_words)
+        pace_window_ms = ungated_window_ms
+        if pace_word_count > 0:
+            first_word_ms = max(eff_win_start, pace_words[0].start_ms)
+            leading_silence_ms = max(0, first_word_ms - eff_win_start)
+            pace_end_ms = t_ms
+            if self.trailing_lookahead_ms > 0 and acoustic.active_pause_ms < 1200:
+                pace_end_ms = min(t_ms, max(pace_words[-1].end_ms, t_ms - self.trailing_lookahead_ms))
+            if turn_active_in_window or leading_silence_ms >= 800:
+                pace_start_ms = first_word_ms
+                trimmed_left_ms = max(0, pace_start_ms - win_start)
+                rem_gated_ms = max(0, clamped_gated_ms - trimmed_left_ms)
+                pace_window_ms = min(ungated_window_ms, max(0, (pace_end_ms - pace_start_ms) - rem_gated_ms))
+            elif pace_end_ms < t_ms:
+                trimmed_right_ms = t_ms - pace_end_ms
+                pace_window_ms = max(0, ungated_window_ms - trimmed_right_ms)
+        else:
+            pace_window_ms = 0
+
+        pace_effective_s = max(pace_window_ms / 1000.0, 1.0)
         pause_gap_s = sum(
             (w2.start_ms - w1.end_ms) / 1000.0
-            for w1, w2 in zip(words, words[1:])
+            for w1, w2 in zip(pace_words, pace_words[1:])
             if (w2.start_ms - w1.end_ms) >= 250
+        )
+        max_word_gap_ms = max(
+            ((w2.start_ms - w1.end_ms) for w1, w2 in zip(pace_words, pace_words[1:])),
+            default=0,
         )
         voiced_speech_s = max(
             0.5,
-            effective_s - pause_gap_s,
-            effective_s * max(acoustic.voiced_ratio, 0.45),
+            pace_effective_s - pause_gap_s,
+            pace_effective_s * max(acoustic.voiced_ratio, 0.45),
         )
 
-        wpm = _clip((transcript.word_count / effective_s) * 60.0, 0.0, 500.0) if transcript.word_count > 0 else 0.0
+        pace_ready = pace_word_count >= 5 and pace_window_ms >= 2500
+        wpm = _clip((pace_word_count / pace_effective_s) * 60.0, 0.0, 500.0) if pace_ready else 0.0
         articulation_wpm = (
-            _clip((transcript.word_count / voiced_speech_s) * 60.0, 0.0, 600.0)
-            if transcript.word_count > 0
+            _clip((pace_word_count / voiced_speech_s) * 60.0, 0.0, 600.0)
+            if pace_ready
             else 0.0
         )
 
@@ -160,10 +201,22 @@ class RollingAnalyzer:
             clarity_score = 100.0
         else:
             # 1. Pace Control
-            too_fast = wpm > 180.0 or articulation_wpm > 225.0
-            too_slow = wpm < 105.0 and longest_pause_ms < 1500
+            effective_longest_pause_ms = max(longest_pause_ms, max_word_gap_ms)
+            too_fast = (
+                pace_window_ms >= 3500
+                and pace_word_count >= 5
+                and (wpm > 180.0 or articulation_wpm > 225.0)
+            )
+            too_slow = (
+                pace_window_ms >= 4000
+                and pace_word_count >= 5
+                and wpm < 105.0
+                and effective_longest_pause_ms < 1500
+            )
             pace_passed = not (too_fast or too_slow)
-            if 125.0 <= wpm <= 165.0:
+            if pace_word_count < 5 or (pace_window_ms < 4000 and wpm < 125.0):
+                pace_score = 100.0
+            elif 125.0 <= wpm <= 165.0:
                 pace_score = 100.0
             elif wpm < 125.0:
                 pace_score = _clip(100.0 * (wpm - 75.0) / 50.0, 0.0, 100.0)
