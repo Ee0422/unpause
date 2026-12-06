@@ -20,8 +20,7 @@ export default function Signup() {
     <div className="container">
       <div className="auth-single">
         <form className="auth-card" onSubmit={submit}>
-          <span className="eyebrow">Sign up</span>
-          <h1 style={{ marginTop: 18 }}>Create your room.</h1>
+          <h1>Create your room.</h1>
           <p className="lede" style={{ fontSize: 16 }}>
             Free in full. No card.
           </p>

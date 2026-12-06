@@ -36,7 +36,6 @@ export default function History() {
     <div className="dash">
       <header className="dash-head dash-head-row">
         <div>
-          <span className="eyebrow">Past debriefs</span>
           <h1 className="room-h1">
             How each one <em>landed.</em>
           </h1>

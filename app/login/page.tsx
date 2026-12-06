@@ -18,8 +18,7 @@ export default function Login() {
     <div className="container">
       <div className="auth-grid">
         <form className="auth-card" onSubmit={submit}>
-          <span className="eyebrow">Log in</span>
-          <h1 style={{ marginTop: 18 }}>Back to the room.</h1>
+          <h1>Back to the room.</h1>
           <p className="lede" style={{ fontSize: 16 }}>
             Your answers are waiting, and only you can see them.
           </p>

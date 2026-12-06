@@ -40,7 +40,6 @@ export default function Pricing() {
     <>
       <section className="hero">
         <div className="container-narrow hero-inner">
-          <span className="eyebrow">Pricing</span>
           <h1 style={{ margin: "28px 0 26px" }}>
             Nothing to buy. <em>Plenty to practise.</em>
           </h1>

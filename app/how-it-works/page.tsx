@@ -62,7 +62,6 @@ export default function HowItWorks() {
     <>
       <section className="hero">
         <div className="container-narrow hero-inner">
-          <span className="eyebrow">How it works</span>
           <h1 style={{ margin: "28px 0 26px" }}>
             Detect, analyse, <em>feedback.</em>
           </h1>

@@ -66,7 +66,6 @@ export default function Privacy() {
     <>
       <section className="hero">
         <div className="container-narrow hero-inner">
-          <span className="eyebrow">Privacy</span>
           <h1 style={{ margin: "28px 0 26px" }}>
             What we keep, and <em>what we never see.</em>
           </h1>

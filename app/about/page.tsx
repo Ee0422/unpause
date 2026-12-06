@@ -18,7 +18,6 @@ export default function About() {
     <>
       <section className="hero">
         <div className="container-narrow hero-inner">
-          <span className="eyebrow">About</span>
           <h1 style={{ margin: "28px 0 26px" }}>
             A mirror, <em>not a judge.</em>
           </h1>

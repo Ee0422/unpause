@@ -187,7 +187,6 @@ function ScrollSection() {
       <div className="scroll-sticky">
         <div className="container">
           <div className="section-head">
-            <span className="eyebrow">The loop</span>
             <h2>
               One spoken answer,{" "}
               <em>read three ways.</em>
@@ -237,7 +236,6 @@ export default function Home() {
       {/* Hero */}
       <section className="hero">
         <div className="container-narrow hero-inner">
-          <span className="eyebrow">Real-time practice · YTL AI Lab Hackathon</span>
           <KineticHero />
           <p className="lede">
             Unpause is a real-time training coach for high-pressure Q&A: job interviews, thesis

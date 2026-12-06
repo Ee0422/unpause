@@ -60,7 +60,6 @@ export default function Dashboard() {
   return (
     <div className="dash">
       <header className="dash-head">
-        <span className="eyebrow">Dashboard</span>
         <h1 className="room-h1">
           {items.length === 0 ? (
             <>
