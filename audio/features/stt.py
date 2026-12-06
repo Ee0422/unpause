@@ -24,7 +24,9 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_WHISPER_MODEL = "tiny.en"
 DEFAULT_CUDA_WHISPER_MODEL = "small.en"
-VERBATIM_INITIAL_PROMPT = "Um, uh, ehm, er, ah, hmm."
+# Omit uncommon spellings like "ehm" from tiny.en's initial_prompt: disfluency.py still catches them,
+# whereas putting "ehm" in tiny.en's prompt reduced rushed-speech word recall on CPU.
+VERBATIM_INITIAL_PROMPT = "Um, uh, er, ah, hmm."
 MAX_CONSECUTIVE_IDENTICAL_TOKENS = 3
 
 DevicePreference = Literal["auto", "cpu", "cuda"]

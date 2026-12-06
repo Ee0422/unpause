@@ -406,7 +406,7 @@ class TestStage3FeedbackPolicy(unittest.TestCase):
 
         # Scenario B: Simultaneous filler failure + steadiness failure over 35 s with periodic phrase gaps.
         self.policy.reset()
-        gap_windows = [(4200, 4700), (12200, 12700), (20200, 20700), (33200, 33700)]
+        gap_windows = [(4200, 4700), (12200, 12700), (24200, 24700), (33200, 33700)]
         last_dsp_tick_ms = -250
         for t_ms in range(0, 35000, 32):
             in_gap = any(gs <= t_ms < ge for gs, ge in gap_windows)
