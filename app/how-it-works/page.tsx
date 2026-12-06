@@ -216,8 +216,8 @@ export default function HowItWorks() {
             <Card title="Good for">
               <span style={{ display: "block" }}>
                 {goodFor.map((g) => (
-                  <span key={g} style={{ display: "flex", gap: 10, marginBottom: 8 }}>
-                    <span className="tick">✓</span> {g}
+                  <span key={g} className="card-line">
+                    <span className="tick">✓</span> <span>{g}</span>
                   </span>
                 ))}
               </span>
@@ -225,8 +225,8 @@ export default function HowItWorks() {
             <Card title="Not for">
               <span style={{ display: "block" }}>
                 {notFor.map((n) => (
-                  <span key={n} style={{ display: "flex", gap: 10, marginBottom: 8 }}>
-                    <span aria-hidden="true" style={{ color: "var(--clay)" }}>—</span> {n}
+                  <span key={n} className="card-line">
+                    <span aria-hidden="true" style={{ color: "var(--clay)" }}>—</span> <span>{n}</span>
                   </span>
                 ))}
               </span>

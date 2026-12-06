@@ -186,7 +186,7 @@ export default function StudioSidebar() {
               href={item.href}
               className={`studio-nav-item${active ? " active" : ""}`}
               aria-current={active ? "page" : undefined}
-              aria-label={collapsed ? item.label : undefined}
+              aria-label={item.label}
               title={collapsed ? item.label : undefined}
               onClick={guard(item.href)}
             >

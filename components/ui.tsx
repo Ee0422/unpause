@@ -18,7 +18,7 @@ export function SectionHead({
       style={center ? { marginLeft: "auto", marginRight: "auto", textAlign: "center" } : undefined}
     >
       {eyebrow && <p className="section-label">{eyebrow}</p>}
-      <h2>
+      <h2 className="has-mask">
         <span className="mask-head" data-reveal>
           <span>{title}</span>
         </span>
@@ -43,7 +43,11 @@ export function CtaBand({
     <section className="band">
       <div className="container">
         <div className="cta-panel" data-reveal>
-          <h2>{headline}</h2>
+          <h2 className="has-mask">
+            <span className="mask-head" data-reveal>
+              <span>{headline}</span>
+            </span>
+          </h2>
           {sub && <p className="lede">{sub}</p>}
           <div className="button-row" style={{ justifyContent: "center" }}>
             <Link href={href} className="btn btn-light">

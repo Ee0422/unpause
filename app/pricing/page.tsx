@@ -58,21 +58,11 @@ export default function Pricing() {
               </>
             }
           />
-          <div className="card" data-reveal style={{ maxWidth: 820 }}>
+          <div className="card card-narrow" data-reveal>
             {includes.map((item) => (
-              <p
-                key={item}
-                style={{
-                  display: "flex",
-                  gap: 12,
-                  alignItems: "flex-start",
-                  marginBottom: 16,
-                  color: "var(--ink)",
-                  fontSize: 16,
-                }}
-              >
-                <span className="tick" style={{ marginTop: 4 }}>✓</span>
-                {item}
+              <p key={item} className="card-line card-line-lg">
+                <span className="tick">✓</span>
+                <span>{item}</span>
               </p>
             ))}
           </div>

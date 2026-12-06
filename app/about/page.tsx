@@ -1,13 +1,10 @@
-import Link from "next/link";
 import { CtaBand, SectionHead } from "@/components/ui";
 
 function Prose({ num, title, children }: { num: string; title: string; children: React.ReactNode }) {
   return (
-    <div data-reveal style={{ maxWidth: 720, marginBottom: 56 }}>
-      <div className="card-num card-num-rule" style={{ maxWidth: 80 }}>
-        {num}
-      </div>
-      <h3 style={{ fontSize: 24, marginBottom: 14 }}>{title}</h3>
+    <div data-reveal className="about-prose">
+      <div className="card-num card-num-rule about-prose-num">{num}</div>
+      <h3 style={{ fontSize: 24 }}>{title}</h3>
       <div style={{ color: "var(--muted)", display: "grid", gap: 14 }}>{children}</div>
     </div>
   );
@@ -153,31 +150,7 @@ export default function About() {
         </div>
       </section>
 
-      <section className="band band-alt">
-        <div className="container">
-          <SectionHead
-            eyebrow="Keep reading"
-            title={
-              <>
-                Where to <em>go next.</em>
-              </>
-            }
-          />
-          <div className="button-row" style={{ marginTop: 0 }}>
-            <Link href="/how-it-works" className="btn btn-solid">
-              See the loop
-            </Link>
-            <Link href="/privacy" className="btn btn-ghost">
-              What we keep, and what we never see
-            </Link>
-            <Link href="/pricing" className="btn btn-ghost">
-              Why it is free
-            </Link>
-          </div>
-        </div>
-      </section>
-
-      <CtaBand
+            <CtaBand
         headline={
           <>
             Practise the moment <em>that breaks you.</em>

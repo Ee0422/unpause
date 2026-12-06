@@ -187,9 +187,13 @@ function ScrollSection() {
       <div className="scroll-sticky">
         <div className="container">
           <div className="section-head">
-            <h2>
-              One spoken answer,{" "}
-              <em>read three ways.</em>
+            <h2 className="has-mask">
+              <span className="mask-head" data-reveal>
+                <span>
+                  One spoken answer,{" "}
+                  <em>read three ways.</em>
+                </span>
+              </span>
             </h2>
           </div>
           <div className="scroll-grid">

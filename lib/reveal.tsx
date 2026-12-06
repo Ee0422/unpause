@@ -12,19 +12,49 @@ export function RevealInit() {
       document.querySelectorAll("[data-reveal]").forEach((el) => el.classList.add("in"));
       return;
     }
+    const isTitle = (el: Element) =>
+      (el.tagName === "H1" || el.tagName === "H2" || el.tagName === "H3") &&
+      !el.classList.contains("kinetic") &&
+      !el.classList.contains("has-mask") &&
+      !el.classList.contains("title-in");
+
     const io = new IntersectionObserver(
       (entries) => {
         entries.forEach((e) => {
-          if (e.isIntersecting) {
-            e.target.classList.add("in");
-            io.unobserve(e.target);
-          }
+          if (!e.isIntersecting) return;
+          if (e.target.hasAttribute("data-reveal")) e.target.classList.add("in");
+          else e.target.classList.add("title-in");
+          io.unobserve(e.target);
         });
       },
       { threshold: 0.1, rootMargin: "0px 0px -40px 0px" }
     );
+
+    const register = (root: ParentNode) => {
+      root.querySelectorAll("h1, h2, h3, .section-label").forEach((el) => {
+        if (el.classList.contains("section-label")) io.observe(el);
+        else if (isTitle(el)) io.observe(el);
+      });
+    };
+
     document.querySelectorAll("[data-reveal]").forEach((el) => io.observe(el));
-    return () => io.disconnect();
+    register(document);
+
+    const mo = new MutationObserver((records) => {
+      records.forEach((record) => {
+        record.addedNodes.forEach((node) => {
+          if (!(node instanceof HTMLElement)) return;
+          if (isTitle(node) || node.classList.contains("section-label")) io.observe(node);
+          register(node);
+        });
+      });
+    });
+    mo.observe(document.body, { childList: true, subtree: true });
+
+    return () => {
+      io.disconnect();
+      mo.disconnect();
+    };
   }, []);
   return null;
 }
@@ -118,7 +148,21 @@ export function useScrollChrome(progressRef: React.RefObject<HTMLDivElement | nu
 export function useMobileCta() {
   const [show, setShow] = useState(false);
   useEffect(() => {
-    const onScroll = () => setShow(window.scrollY > 300);
+    let lastY = window.scrollY;
+    let ticking = false;
+
+    const onScroll = () => {
+      if (ticking) return;
+      ticking = true;
+      requestAnimationFrame(() => {
+        const y = window.scrollY;
+        if (y <= 300) setShow(false);
+        else if (y > lastY + 4) setShow(false);
+        else if (y < lastY - 4) setShow(true);
+        lastY = y;
+        ticking = false;
+      });
+    };
     window.addEventListener("scroll", onScroll, { passive: true });
     onScroll();
     return () => window.removeEventListener("scroll", onScroll);
