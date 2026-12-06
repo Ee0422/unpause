@@ -15,7 +15,7 @@ from audio.analyzer.metrics import RollingAnalyzer
 from audio.analyzer.scorer import compute_session_score
 from audio.features.disfluency import detect_disfluencies, normalize_token
 from audio.features.dsp import AcousticFeatureExtractor
-from audio.features.stt import ChunkedEnglishSTT, DEFAULT_WHISPER_MODEL
+from audio.features.stt import ChunkedEnglishSTT, DevicePreference, resolve_stt_runtime
 from audio.features.vad import VadBackendName, VoiceActivityDetector
 from audio.feedback.echo_gate import HalfDuplexEchoGate
 from audio.feedback.policy import CoachingPolicy
@@ -26,6 +26,21 @@ SAMPLE_RATE_HZ = 16000
 CHANNELS = 1
 SAMPLE_WIDTH_BYTES = 2
 DEFAULT_FRAME_MS = 32
+DEFAULT_EVAL_WINDOW_MS = 8000
+
+FAULT_ONSET_MS: dict[str, int] = {
+    "rushed_pace": 240,
+    "filler_heavy": 240,
+    "long_pauses": 16000,
+    "unsteady_voice": 1000,
+}
+
+DEFAULT_TTFA_CEILINGS_MS: dict[str, int] = {
+    "rushed_pace": 12500,
+    "filler_heavy": 12000,
+    "long_pauses": 2000,
+    "unsteady_voice": 10500,
+}
 
 
 def load_wav_frames(wav_path: Path, frame_ms: int = DEFAULT_FRAME_MS) -> tuple[list[AudioFrame], int]:
@@ -181,7 +196,9 @@ def evaluate_fixture(
     fixture: dict[str, Any],
     wav_path: Path,
     gates: dict[str, Any],
-    whisper_model: str = DEFAULT_WHISPER_MODEL,
+    whisper_model: str | None = None,
+    device: DevicePreference | str = "auto",
+    hop_ms: int | None = None,
     vad_backend: VadBackendName = "auto",
     max_rtf: float = 0.50,
     stage: str = "all",
@@ -189,16 +206,23 @@ def evaluate_fixture(
     shared_model: Any | None = None,
 ) -> dict[str, Any]:
     """Stream one .wav fixture through Stage 1 (and Stage 2/3 if stage=='all') and evaluate gates."""
+    window_ms = int(gates.get("rolling_window_ms", DEFAULT_EVAL_WINDOW_MS))
     frames, duration_ms = load_wav_frames(wav_path, frame_ms=DEFAULT_FRAME_MS)
     vad = VoiceActivityDetector(backend=vad_backend)
-    extractor = AcousticFeatureExtractor(vad=vad)
+    extractor = AcousticFeatureExtractor(vad=vad, window_ms=window_ms)
     if stt_instance is not None:
         stt = stt_instance
     else:
-        stt = ChunkedEnglishSTT(model_size=whisper_model, model=shared_model)
+        stt = ChunkedEnglishSTT(
+            model_size=whisper_model,
+            device=device,
+            window_ms=window_ms,
+            hop_ms=hop_ms,
+            model=shared_model,
+        )
 
     run_stage_2_3 = stage == "all"
-    analyzer = RollingAnalyzer() if run_stage_2_3 else None
+    analyzer = RollingAnalyzer(window_ms=window_ms) if run_stage_2_3 else None
     echo_gate = HalfDuplexEchoGate(tail_guard_ms=400) if run_stage_2_3 else None
     tts = MockTTSBackend(echo_gate=echo_gate) if run_stage_2_3 else None
     policy = CoachingPolicy() if run_stage_2_3 else None
@@ -208,6 +232,7 @@ def evaluate_fixture(
     voiced_rms_win: deque[tuple[int, float]] = deque()
     first_speech_ms: int | None = None
     last_speech_ms: int | None = None
+    last_dsp_tick_ms = -250
 
     t_wall_start = time.perf_counter()
     for frame in frames:
@@ -219,11 +244,24 @@ def evaluate_fixture(
             last_speech_ms = frame.t_ms + frame.duration_ms
             voiced_rms_win.append((frame.t_ms, feats.rms_dbfs))
 
-        cutoff = frame.t_ms - 10000
+        cutoff = frame.t_ms - window_ms
         while voiced_rms_win and voiced_rms_win[0][0] < cutoff:
             voiced_rms_win.popleft()
 
         if run_stage_2_3 and policy is not None:
+            if (frame.t_ms - last_dsp_tick_ms) >= 250:
+                last_dsp_tick_ms = frame.t_ms
+                mean_rms = (
+                    sum(v for _, v in voiced_rms_win) / len(voiced_rms_win)
+                    if voiced_rms_win
+                    else feats.rms_dbfs
+                )
+                policy.on_dsp_tick(
+                    t_ms=frame.t_ms,
+                    acoustic=feats,
+                    recent_pauses=extractor.pauses,
+                    voiced_rms_mean_dbfs=mean_rms,
+                )
             policy.on_vad_frame(
                 t_ms=frame.t_ms,
                 is_speech=feats.is_speech,
@@ -361,6 +399,8 @@ def evaluate_fixture(
     alerts: list[FeedbackEvent] = []
     alert_dims: list[str] = []
     overall_score: float | None = None
+    ttfa_candidate_ms: int | None = None
+    ttfa_spoken_ms: int | None = None
 
     if run_stage_2_3 and analyzer is not None and policy is not None:
         a_times = analyzer.compute_times_ms
@@ -387,6 +427,21 @@ def evaluate_fixture(
             if dim not in alert_dims:
                 alert_failures.append(f"missing_alert_dim={dim} (got={alert_dims})")
 
+        fx_id = str(fixture.get("id", ""))
+        if fx_id in FAULT_ONSET_MS and expected_dims:
+            onset_ms = int(fixture.get("fault_onset_ms", FAULT_ONSET_MS[fx_id]))
+            matched = [a for a in alerts if a.dimension in expected_dims]
+            if matched:
+                first_ev = matched[0]
+                ttfa_candidate_ms = max(0, int(first_ev.t_ms) - onset_ms)
+                spoken_t = int(first_ev.spoken_at_ms if first_ev.spoken_at_ms is not None else first_ev.t_ms)
+                ttfa_spoken_ms = max(0, spoken_t - onset_ms)
+                ttfa_ceiling = int(
+                    fixture.get("max_ttfa_ms", gates.get("max_ttfa_ms_by_fixture", {}).get(fx_id, DEFAULT_TTFA_CEILINGS_MS[fx_id]))
+                )
+                if ttfa_spoken_ms > ttfa_ceiling:
+                    alert_failures.append(f"ttfa_spoken_ms={ttfa_spoken_ms} > {ttfa_ceiling}")
+
     stage1_passed = len(failures) == 0
     alert_gate_passed = len(alert_failures) == 0 if run_stage_2_3 else True
     all_failures = failures + alert_failures
@@ -397,6 +452,7 @@ def evaluate_fixture(
         "duration_ms": duration_ms,
         "vad_backend": vad.backend_name,
         "whisper_model": stt.model_size,
+        "device": stt.resolved_device,
         "whisper_decode_calls": stt.decode_calls,
         "word_count": word_count,
         "measured_wpm": round(measured_wpm, 2),
@@ -415,6 +471,8 @@ def evaluate_fixture(
         "max_dsp_ms": round(max_dsp_ms, 3),
         "mean_analysis_ms": round(mean_analysis_ms, 3),
         "max_analysis_ms": round(max_analysis_ms, 3),
+        "ttfa_candidate_ms": ttfa_candidate_ms,
+        "ttfa_spoken_ms": ttfa_spoken_ms,
         "rtf": round(rtf, 4),
         "alerts": [a.to_dict() for a in alerts],
         "alert_count": len(alerts),
@@ -462,13 +520,16 @@ def _format_table(results: list[dict[str, Any]]) -> str:
 def _format_alert_matrix(results: list[dict[str, Any]]) -> str:
     header = (
         f"{'Fixture':<16} | {'Alerts':>6} | {'Alert Dims':<14} | {'Expected Dims':<14} | "
-        f"{'Anal(ms)':>8} | {'RTF':>6} | {'Score':>5} | {'Alert Gate'}"
+        f"{'TTFA(ms)':>10} | {'Anal(ms)':>8} | {'RTF':>6} | {'Score':>5} | {'Alert Gate'}"
     )
     sep = "-" * len(header)
     lines = [header, sep]
     for r in results:
         got_dims = ",".join(r["alert_dimensions"]) if r["alert_dimensions"] else "none"
         exp_dims = ",".join(r["expected_alert_dimensions"]) if r["expected_alert_dimensions"] else "none"
+        ttfa_s = r.get("ttfa_spoken_ms")
+        ttfa_c = r.get("ttfa_candidate_ms")
+        ttfa_str = f"{ttfa_c}/{ttfa_s}" if ttfa_s is not None else "n/a"
         anal_str = f"{r['max_analysis_ms']:.2f}"
         rtf_str = f"{r['rtf']:.3f}"
         score_str = f"{r['overall_score_0_100']:.1f}" if r["overall_score_0_100"] is not None else "n/a"
@@ -479,7 +540,7 @@ def _format_alert_matrix(results: list[dict[str, Any]]) -> str:
             gate_str = f"FAIL ({'; '.join(r['alert_failures'])})"
         lines.append(
             f"{r['id']:<16} | {r['alert_count']:>6} | {got_dims:<14} | {exp_dims:<14} | "
-            f"{anal_str:>8} | {rtf_str:>6} | {score_str:>5} | {gate_str}"
+            f"{ttfa_str:>10} | {anal_str:>8} | {rtf_str:>6} | {score_str:>5} | {gate_str}"
         )
     return "\n".join(lines)
 
@@ -505,8 +566,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--whisper-model",
-        default=DEFAULT_WHISPER_MODEL,
-        help="faster-whisper English model size (e.g. tiny.en, base.en).",
+        default=None,
+        help="faster-whisper English model size (default: tiny.en on CPU, small.en on CUDA).",
+    )
+    parser.add_argument(
+        "--device",
+        choices=["auto", "cpu", "cuda"],
+        default="auto",
+        help="Compute device tiering: auto, cpu, or cuda (default: auto).",
     )
     parser.add_argument(
         "--vad-backend",
@@ -552,15 +619,27 @@ def main(argv: list[str] | None = None) -> int:
     fixtures_dir = Path(args.fixtures_dir)
 
     shared_model = None
+    resolved_device = "cpu"
+    resolved_model = args.whisper_model or "tiny.en"
+    resolved_hop_ms = 2000
     if fixtures:
         from faster_whisper import WhisperModel
 
-        shared_model = WhisperModel(
-            args.whisper_model,
-            device="cpu",
-            compute_type="int8",
-            cpu_threads=4,
-        )
+        (
+            resolved_device,
+            resolved_model,
+            resolved_ct,
+            resolved_threads,
+            resolved_hop_ms,
+            shared_model,
+        ) = resolve_stt_runtime(device=args.device, model_size=args.whisper_model)
+        if shared_model is None:
+            shared_model = WhisperModel(
+                resolved_model,
+                device=resolved_device,
+                compute_type=resolved_ct,
+                cpu_threads=resolved_threads,
+            )
 
     results: list[dict[str, Any]] = []
     for fixture in fixtures:
@@ -570,7 +649,9 @@ def main(argv: list[str] | None = None) -> int:
                 fixture=fixture,
                 wav_path=wav_path,
                 gates=gates,
-                whisper_model=args.whisper_model,
+                whisper_model=resolved_model,
+                device=resolved_device,
+                hop_ms=resolved_hop_ms,
                 vad_backend=args.vad_backend,
                 max_rtf=args.max_rtf,
                 stage=args.stage,
@@ -588,7 +669,9 @@ def main(argv: list[str] | None = None) -> int:
     alert_matrix_passed = all(r["alert_gate_passed"] for r in results)
     report = {
         "manifest": str(manifest_path),
-        "whisper_model": args.whisper_model,
+        "device": resolved_device,
+        "whisper_model": resolved_model,
+        "hop_ms": resolved_hop_ms,
         "vad_backend": args.vad_backend,
         "stage": args.stage,
         "max_rtf": args.max_rtf,

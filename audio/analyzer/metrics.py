@@ -45,11 +45,11 @@ def _compute_fragment_ratio(transcript: TranscriptWindow, gap_ms: int = 800) -> 
 
 
 class RollingAnalyzer:
-    """Deterministic Stage 2 evaluator operating on 10 s rolling windows."""
+    """Deterministic Stage 2 evaluator operating on 8 s rolling windows."""
 
     def __init__(
         self,
-        window_ms: int = 10000,
+        window_ms: int = 8000,
         clarity_word_conf_fail: float = 0.50,
         clarity_word_conf_optimal: float = 0.75,
     ) -> None:

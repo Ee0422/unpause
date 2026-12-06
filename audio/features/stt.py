@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import logging
 import math
+import os
+import sys
 import time
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -20,7 +22,85 @@ from audio.schemas import AudioFrame, TranscriptWindow, WordToken
 logger = logging.getLogger(__name__)
 
 DEFAULT_WHISPER_MODEL = "tiny.en"
+DEFAULT_CUDA_WHISPER_MODEL = "small.en"
 VERBATIM_INITIAL_PROMPT = "Um, uh, er, ah, hmm."
+MAX_CONSECUTIVE_IDENTICAL_TOKENS = 3
+
+DevicePreference = Literal["auto", "cpu", "cuda"]
+
+
+def default_cpu_threads() -> int:
+    """Return balanced CPU thread count capped at 8 (~physical core count)."""
+    logical = os.cpu_count() or 4
+    est_physical = max(1, logical // 2) if logical >= 4 else logical
+    return max(1, min(8, est_physical))
+
+
+def _register_cuda_dll_dirs() -> None:
+    """Register any already-installed NVIDIA cuBLAS/cuDNN DLL directories on Windows."""
+    if os.name != "nt" or not hasattr(os, "add_dll_directory"):
+        return
+    for root_str in sys.path:
+        if not root_str:
+            continue
+        root = os.path.abspath(root_str)
+        for rel in (os.path.join("nvidia", "cublas", "bin"), os.path.join("nvidia", "cudnn", "bin")):
+            candidate = os.path.join(root, rel)
+            if os.path.isdir(candidate):
+                try:
+                    os.add_dll_directory(candidate)
+                except OSError:
+                    pass
+
+
+def resolve_stt_runtime(
+    device: DevicePreference | str = "auto",
+    model_size: str | None = None,
+    compute_type: str | None = None,
+    cpu_threads: int | None = None,
+) -> tuple[str, str, str, int, int, Any | None]:
+    """Resolve STT device/model/compute_type/threads/hop_ms with CPU-first universal fallback."""
+    pref = str(device or "auto").lower()
+    if pref not in ("auto", "cpu", "cuda"):
+        raise ValueError(f"Unsupported device preference: {device!r}")
+
+    threads = int(cpu_threads) if cpu_threads is not None else default_cpu_threads()
+    cpu_model = model_size or DEFAULT_WHISPER_MODEL
+    cpu_ct = compute_type if (pref == "cpu" and compute_type) else "int8"
+
+    if pref == "cpu":
+        return "cpu", cpu_model, cpu_ct, threads, 2000, None
+
+    cuda_model = model_size or DEFAULT_CUDA_WHISPER_MODEL
+    cuda_ct = compute_type or "float16"
+    try:
+        import ctranslate2
+        from faster_whisper import WhisperModel
+
+        if ctranslate2.get_cuda_device_count() <= 0:
+            raise RuntimeError("No CUDA devices reported by ctranslate2")
+
+        _register_cuda_dll_dirs()
+        cuda_whisper = WhisperModel(cuda_model, device="cuda", compute_type=cuda_ct)
+        smoke_segs, _ = cuda_whisper.transcribe(
+            np.zeros(16000, dtype=np.float32),
+            language="en",
+            beam_size=1,
+            word_timestamps=False,
+            vad_filter=False,
+        )
+        list(smoke_segs)
+        return "cuda", cuda_model, cuda_ct, threads, 1000, cuda_whisper
+    except Exception as exc:
+        logger.warning(
+            "CUDA Whisper (%s/%s) unavailable or failed smoke check (%s); falling back to CPU (%s/int8, threads=%d).",
+            cuda_model,
+            cuda_ct,
+            exc,
+            cpu_model,
+            threads,
+        )
+        return "cpu", cpu_model, "int8", threads, 2000, None
 
 
 def normalize_stt_gain(
@@ -129,29 +209,52 @@ class ChunkedEnglishSTT:
 
     def __init__(
         self,
-        model_size: str = DEFAULT_WHISPER_MODEL,
-        device: str = "cpu",
-        compute_type: str = "int8",
-        cpu_threads: int = 4,
-        window_ms: int = 10000,
+        model_size: str | None = None,
+        device: DevicePreference | str = "auto",
+        compute_type: str | None = None,
+        cpu_threads: int | None = None,
+        window_ms: int = 8000,
         chunk_ms: int = 4000,
         overlap_ms: int = 1500,
-        hop_ms: int = 2000,
+        hop_ms: int | None = None,
         right_lookahead_ms: int = 500,
         initial_prompt: str = VERBATIM_INITIAL_PROMPT,
         model: Any | None = None,
     ) -> None:
-        self.model_size = model_size
-        self.device = device
-        self.compute_type = compute_type
-        self.cpu_threads = int(cpu_threads)
+        if model is not None:
+            resolved_device = device if device in ("cpu", "cuda") else "cpu"
+            resolved_model = model_size or DEFAULT_WHISPER_MODEL
+            resolved_ct = compute_type or "int8"
+            resolved_threads = int(cpu_threads) if cpu_threads is not None else default_cpu_threads()
+            recommended_hop = 2000
+            preloaded = model
+        else:
+            (
+                resolved_device,
+                resolved_model,
+                resolved_ct,
+                resolved_threads,
+                recommended_hop,
+                preloaded,
+            ) = resolve_stt_runtime(
+                device=device,
+                model_size=model_size,
+                compute_type=compute_type,
+                cpu_threads=cpu_threads,
+            )
+
+        self.requested_device = str(device)
+        self.model_size = resolved_model
+        self.device = resolved_device
+        self.compute_type = resolved_ct
+        self.cpu_threads = int(resolved_threads)
         self.window_ms = int(window_ms)
         self.chunk_ms = int(chunk_ms)
         self.overlap_ms = int(overlap_ms)
-        self.hop_ms = int(hop_ms)
+        self.hop_ms = int(recommended_hop if hop_ms is None else hop_ms)
         self.right_lookahead_ms = max(0, int(right_lookahead_ms))
         self.initial_prompt = initial_prompt
-        self._model = model
+        self._model = preloaded
 
         self._max_slice_samples = int((self.chunk_ms + self.overlap_ms) * self.SAMPLE_RATE_HZ / 1000)
         self.reset()
@@ -175,6 +278,19 @@ class ChunkedEnglishSTT:
         self._skipped_silent_hops = 0
         self._skipped_short_slices = 0
         self._decode_errors = 0
+        self._loop_tokens_dropped = 0
+
+    @property
+    def resolved_device(self) -> str:
+        return self.device
+
+    @property
+    def resolved_model_size(self) -> str:
+        return self.model_size
+
+    @property
+    def loop_tokens_dropped(self) -> int:
+        return self._loop_tokens_dropped
 
     @property
     def all_words(self) -> tuple[WordToken, ...]:
@@ -254,6 +370,7 @@ class ChunkedEnglishSTT:
 
         audio_for_whisper = normalize_stt_gain(audio_slice)
         model = self._ensure_model()
+        no_repeat_ngram = 0 if "tiny" in self.model_size else 3
         t0 = time.perf_counter()
         try:
             raw_segments, _ = model.transcribe(
@@ -266,6 +383,7 @@ class ChunkedEnglishSTT:
                 vad_filter=False,
                 temperature=0.0,
                 repetition_penalty=1.02,
+                no_repeat_ngram_size=no_repeat_ngram,
                 no_speech_threshold=0.75,
                 log_prob_threshold=-1.5,
                 compression_ratio_threshold=2.4,
@@ -277,9 +395,15 @@ class ChunkedEnglishSTT:
 
         safe_end_ms = t_now_ms if final else max(slice_start_ms, t_now_ms - self.right_lookahead_ms)
         decoded_words: list[WordToken] = []
+        last_norm: str | None = None
+        identical_run = 0
         for seg in raw_segments:
             seg_lower = str(getattr(seg, "text", "")).strip().lower()
-            if "thank you for watching" in seg_lower or "thanks for watching" in seg_lower:
+            if (
+                "thank you for watching" in seg_lower
+                or "thanks for watching" in seg_lower
+                or "so much for watching" in seg_lower
+            ):
                 continue
             for w in getattr(seg, "words", None) or []:
                 raw_text = str(getattr(w, "word", "")).strip()
@@ -287,6 +411,14 @@ class ChunkedEnglishSTT:
                 norm = normalize_token(cleaned)
                 if not norm:
                     continue
+                if norm == last_norm:
+                    identical_run += 1
+                    if identical_run >= MAX_CONSECUTIVE_IDENTICAL_TOKENS:
+                        self._loop_tokens_dropped += 1
+                        continue
+                else:
+                    last_norm = norm
+                    identical_run = 1
                 prob = float(max(0.0, min(1.0, float(getattr(w, "probability", 1.0)))))
                 if prob < 0.15 and norm not in CORE_FILLERS:
                     continue

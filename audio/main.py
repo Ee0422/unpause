@@ -22,7 +22,7 @@ from audio.analyzer.scorer import AudioFeatureExporter, compute_session_score, w
 from audio.capture.mic import AudioSource, LiveMicSource, list_input_devices
 from audio.capture.replay import WavReplaySource
 from audio.features.dsp import AcousticFeatureExtractor
-from audio.features.stt import ChunkedEnglishSTT, DEFAULT_WHISPER_MODEL
+from audio.features.stt import ChunkedEnglishSTT, DevicePreference
 from audio.features.vad import VadBackendName, VoiceActivityDetector
 from audio.feedback.echo_gate import HalfDuplexEchoGate
 from audio.feedback.policy import CoachingPolicy
@@ -46,7 +46,9 @@ class AudioCoachPipeline:
         self,
         *,
         vad_backend: VadBackendName = "auto",
-        whisper_model: str = DEFAULT_WHISPER_MODEL,
+        whisper_model: str | None = None,
+        device: DevicePreference | str = "auto",
+        window_ms: int = 8000,
         tts_backend: TTSBackend | None = None,
         echo_gate: HalfDuplexEchoGate | None = None,
         stt: ChunkedEnglishSTT | None = None,
@@ -54,14 +56,23 @@ class AudioCoachPipeline:
         stt_queue_maxsize: int = 256,
         quiet: bool = False,
     ) -> None:
+        self.window_ms = int(window_ms)
         self.echo_gate = echo_gate if echo_gate is not None else HalfDuplexEchoGate(tail_guard_ms=400)
         self.tts: TTSBackend = (
             tts_backend if tts_backend is not None else MockTTSBackend(echo_gate=self.echo_gate)
         )
         self.vad = VoiceActivityDetector(backend=vad_backend)
-        self.extractor = AcousticFeatureExtractor(vad=self.vad)
-        self.stt = stt if stt is not None else ChunkedEnglishSTT(model_size=whisper_model)
-        self.analyzer = RollingAnalyzer()
+        self.extractor = AcousticFeatureExtractor(vad=self.vad, window_ms=self.window_ms)
+        self.stt = (
+            stt
+            if stt is not None
+            else ChunkedEnglishSTT(
+                model_size=whisper_model,
+                device=device,
+                window_ms=self.window_ms,
+            )
+        )
+        self.analyzer = RollingAnalyzer(window_ms=self.window_ms)
         self.exporter = AudioFeatureExporter()
         self.policy = CoachingPolicy()
 
@@ -263,6 +274,7 @@ class AudioCoachPipeline:
             self._stt_thread.start()
 
         t_wall_start = time.perf_counter()
+        last_dsp_tick_ms = -250
         try:
             for frame in source.frames():
                 if self._stop_event.is_set():
@@ -300,7 +312,7 @@ class AudioCoachPipeline:
 
                 if feats.is_speech:
                     self._voiced_rms_win.append((frame.t_ms, feats.rms_dbfs))
-                cutoff = frame.t_ms - 10000
+                cutoff = frame.t_ms - self.window_ms
                 while self._voiced_rms_win and self._voiced_rms_win[0][0] < cutoff:
                     self._voiced_rms_win.popleft()
 
@@ -312,6 +324,14 @@ class AudioCoachPipeline:
 
                 with self._lock:
                     self.exporter.record_pauses(self.extractor.pauses)
+                    if (frame.t_ms - last_dsp_tick_ms) >= 250:
+                        last_dsp_tick_ms = frame.t_ms
+                        self.policy.on_dsp_tick(
+                            t_ms=frame.t_ms,
+                            acoustic=feats,
+                            recent_pauses=self.extractor.pauses,
+                            voiced_rms_mean_dbfs=mean_rms,
+                        )
                     delivered = self.policy.on_vad_frame(
                         t_ms=frame.t_ms,
                         is_speech=feats.is_speech,
@@ -415,6 +435,8 @@ class AudioCoachPipeline:
             "output_path": written_path,
             "word_count": len(self.stt.all_words),
             "pauses_count": len(self.extractor.pauses),
+            "resolved_device": self.stt.resolved_device,
+            "resolved_whisper_model": self.stt.resolved_model_size,
             "diagnostics": diagnostics,
         }
 
@@ -436,9 +458,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--device",
+        choices=["auto", "cpu", "cuda"],
+        default="auto",
+        help="Whisper compute device tiering: auto (CUDA small.en -> CPU tiny.en fallback), cpu, or cuda (default: auto).",
+    )
+    parser.add_argument(
+        "--mic-device",
         type=int,
         default=None,
-        help="Optional sounddevice input device index.",
+        help="Optional sounddevice microphone input device index.",
     )
     parser.add_argument(
         "--list-devices",
@@ -458,8 +486,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--whisper-model",
-        default=DEFAULT_WHISPER_MODEL,
-        help="faster-whisper English model size (default: tiny.en).",
+        default=None,
+        help="faster-whisper English model size (default: tiny.en on CPU, small.en on CUDA).",
     )
     parser.add_argument(
         "--vad-backend",
@@ -531,6 +559,7 @@ def main(argv: list[str] | None = None) -> int:
     pipeline = AudioCoachPipeline(
         vad_backend=args.vad_backend,
         whisper_model=args.whisper_model,
+        device=args.device,
         echo_gate=echo_gate,
         async_stt=async_stt,
         quiet=args.quiet,
@@ -547,10 +576,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.mode == "live":
-        source: AudioSource = LiveMicSource(device=args.device, duration_s=args.duration)
+        source: AudioSource = LiveMicSource(device=args.mic_device, duration_s=args.duration)
         if not args.quiet:
             print(
-                f"Starting live English audio coach (model={args.whisper_model}, tts={tts_choice}). "
+                f"Starting live English audio coach (device={pipeline.stt.resolved_device}, "
+                f"model={pipeline.stt.resolved_model_size}, tts={tts_choice}). "
                 "Press Ctrl+C to stop.",
                 flush=True,
             )
