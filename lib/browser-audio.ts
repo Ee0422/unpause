@@ -62,6 +62,8 @@ function downsampleTo16kInt16(input: Float32Array, inputRate: number): Int16Arra
 
 export class BrowserMicStreamer {
   private static readonly CHUNK_SAMPLES = 3072; // 192 ms (6 x 32ms frames) at 16 kHz
+  private static readonly MAX_QUEUE_CHUNKS = 64;
+  private static readonly MAX_BATCH_CHUNKS = 8;
 
   private stream: MediaStream | null = null;
   private audioCtx: AudioContext | null = null;
@@ -69,6 +71,10 @@ export class BrowserMicStreamer {
   private processorNode: ScriptProcessorNode | null = null;
   private gainNode: GainNode | null = null;
   private pending: number[] = [];
+  private sendQueue: Array<{ samples: Int16Array; gated: boolean }> = [];
+  private sending = false;
+  private runToken = 0;
+  private sessionId = "local";
   private active = false;
   private ttsPlaying = false;
   private tailUntilMs = 0;
@@ -80,7 +86,7 @@ export class BrowserMicStreamer {
       this.tailUntilMs = Date.now() + 350;
     } else {
       this.ttsPlaying = false;
-      this.tailUntilMs = Date.now() + 350;
+      this.tailUntilMs = Date.now() + 650;
     }
   }
 
@@ -140,6 +146,11 @@ export class BrowserMicStreamer {
     this.processorNode = proc;
     this.gainNode = zeroGain;
     this.pending = [];
+    this.sendQueue = [];
+    this.sending = false;
+    this.runToken += 1;
+    const myToken = this.runToken;
+    this.sessionId = opts.sessionId;
     this.active = true;
     this.onLevel = opts.onLevel;
 
@@ -174,15 +185,13 @@ export class BrowserMicStreamer {
 
       while (this.pending.length >= BrowserMicStreamer.CHUNK_SAMPLES) {
         const chunkSamples = new Int16Array(this.pending.splice(0, BrowserMicStreamer.CHUNK_SAMPLES));
-        fetch("/api/video-coach/audio-chunk", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/octet-stream",
-            "X-Session-Id": opts.sessionId,
-            "X-TTS-Playing": gated ? "1" : "0",
-          },
-          body: chunkSamples.buffer,
-        }).catch(() => {});
+        if (this.sendQueue.length >= BrowserMicStreamer.MAX_QUEUE_CHUNKS) {
+          this.sendQueue.shift();
+        }
+        this.sendQueue.push({ samples: chunkSamples, gated });
+      }
+      if (this.sendQueue.length > 0) {
+        void this.drainQueue(myToken);
       }
     };
 
@@ -191,11 +200,61 @@ export class BrowserMicStreamer {
     zeroGain.connect(ctx.destination);
   }
 
+  private async drainQueue(token: number): Promise<void> {
+    if (this.sending) return;
+    this.sending = true;
+    try {
+      while (this.active && token === this.runToken && this.sendQueue.length > 0) {
+        const first = this.sendQueue[0];
+        const batchGated = first.gated;
+        const batch: Int16Array[] = [];
+        let totalSamples = 0;
+        while (
+          this.sendQueue.length > 0 &&
+          batch.length < BrowserMicStreamer.MAX_BATCH_CHUNKS &&
+          this.sendQueue[0].gated === batchGated
+        ) {
+          const item = this.sendQueue.shift()!;
+          batch.push(item.samples);
+          totalSamples += item.samples.length;
+        }
+        let merged: Int16Array;
+        if (batch.length === 1) {
+          merged = batch[0];
+        } else {
+          merged = new Int16Array(totalSamples);
+          let offset = 0;
+          for (const part of batch) {
+            merged.set(part, offset);
+            offset += part.length;
+          }
+        }
+        await fetch("/api/video-coach/audio-chunk", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "X-Session-Id": this.sessionId,
+            "X-TTS-Playing": batchGated ? "1" : "0",
+          },
+          body: merged.buffer as ArrayBuffer,
+        }).catch(() => {});
+      }
+    } finally {
+      this.sending = false;
+      if (this.active && token === this.runToken && this.sendQueue.length > 0) {
+        void this.drainQueue(token);
+      }
+    }
+  }
+
   stop() {
     this.active = false;
+    this.runToken += 1;
     this.ttsPlaying = false;
     this.listening = false;
     this.pending = [];
+    this.sendQueue = [];
+    this.sending = false;
     this.onLevel?.(0);
     try {
       this.processorNode?.disconnect();
