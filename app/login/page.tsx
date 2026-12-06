@@ -4,21 +4,15 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Suspense, useState } from "react";
 import { AuthDivider, GoogleButton } from "@/components/google-auth";
+import { EmailPasswordForm } from "@/components/email-auth";
 
 export default function Login() {
   const router = useRouter();
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-
-  const submit = (e: React.FormEvent) => {
-    e.preventDefault();
-    router.push("/dashboard");
-  };
 
   return (
     <div className="container">
       <div className="auth-grid">
-        <form className="auth-card" onSubmit={submit}>
+        <div className="auth-card">
           <h1>Back to the room.</h1>
           <p className="lede" style={{ fontSize: 16 }}>
             Your answers are waiting, and only you can see them.
@@ -29,42 +23,18 @@ export default function Login() {
           </Suspense>
           <AuthDivider />
 
-          <div className="field">
-            <label htmlFor="email">Email</label>
-            <input
-              id="email"
-              name="email"
-              type="email"
-              autoComplete="email"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              required
+          <Suspense fallback={null}>
+            <EmailPasswordForm
+              mode="login"
+              submitLabel="Log in"
+              onSuccess={() => router.push("/dashboard")}
             />
-          </div>
-          <div className="field">
-            <label htmlFor="password">Password</label>
-            <input
-              id="password"
-              name="password"
-              type="password"
-              autoComplete="current-password"
-              minLength={8}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              required
-            />
-            <p className="small-print field-help">
-              Eight characters or more. No password reset email yet.
-            </p>
-          </div>
+          </Suspense>
 
-          <button type="submit" className="btn btn-solid">
-            Log in
-          </button>
           <p className="auth-switch">
             No account yet? <Link href="/signup">Sign up</Link>
           </p>
-        </form>
+        </div>
 
         <div className="auth-aside">
           <div className="auth-aside-card" data-reveal>
