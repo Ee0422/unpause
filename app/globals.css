@@ -566,35 +566,7 @@ main {
 
 .product-panel {
   position: relative;
-  border-radius: var(--r-panel);
-  background: var(--paper-2);
-  border: 1px solid var(--hairline);
-  padding: clamp(40px, 6vw, 80px) clamp(20px, 4vw, 64px);
-  overflow: hidden;
-}
-
-.product-panel::before {
-  content: "";
-  position: absolute;
-  inset: -30%;
-  background: radial-gradient(ellipse 50% 45% at 50% 0%, rgba(180, 85, 43, 0.16), transparent 65%);
-  pointer-events: none;
-}
-
-.product-panel::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background-image: radial-gradient(rgba(20, 22, 26, 0.10) 1px, transparent 1px);
-  background-size: 22px 22px;
-  -webkit-mask-image: radial-gradient(ellipse 70% 60% at 50% 30%, black 0%, transparent 75%);
-  mask-image: radial-gradient(ellipse 70% 60% at 50% 30%, black 0%, transparent 75%);
-  pointer-events: none;
-}
-
-.product-panel > * {
-  position: relative;
-  z-index: 1;
+  padding: clamp(24px, 4vw, 56px) clamp(20px, 4vw, 64px);
 }
 
 /* product window */
@@ -621,11 +593,22 @@ main {
 }
 
 .pw-dot {
-  width: 10px;
-  height: 10px;
+  width: 12px;
+  height: 12px;
   border-radius: 50%;
-  border: 1px solid var(--hairline-strong);
-  background: var(--card);
+  border: none;
+}
+
+.pw-dot.red {
+  background: #FF5F57;
+}
+
+.pw-dot.yellow {
+  background: #FEBC2E;
+}
+
+.pw-dot.green {
+  background: #28C840;
 }
 
 .pw-body {

@@ -263,9 +263,9 @@ export default function Home() {
           <div className="product-panel" data-reveal>
             <div className="product-window">
               <div className="pw-titlebar">
-                <span className="pw-dot" />
-                <span className="pw-dot" />
-                <span className="pw-dot" />
+                <span className="pw-dot red" />
+                <span className="pw-dot yellow" />
+                <span className="pw-dot green" />
                 <span style={{ marginLeft: 10 }}>The diagnosis</span>
               </div>
               <div className="pw-body">
