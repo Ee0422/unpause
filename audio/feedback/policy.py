@@ -123,8 +123,8 @@ class CoachingPolicy:
         if bucket == "steadiness":
             return (
                 metrics.rms_drop_db >= 11.0
-                or metrics.pitch_range_p90_p10_semitones >= 13.5
-                or metrics.pitch_std_semitones >= 6.5
+                or metrics.pitch_range_p90_p10_semitones >= 14.5
+                or metrics.pitch_std_semitones >= 6.8
             )
         if bucket == "clarity":
             return metrics.clarity_index < 0.50 or metrics.mean_word_confidence < 0.40
@@ -254,9 +254,9 @@ class CoachingPolicy:
                 if rms_drop >= 9.0:
                     return ("steadiness_volume_drop", "warning", "rms_drop_db", rms_drop, 9.0)
                 return ("steadiness_volume_drop", "warning", "rms_std_dbfs", rms_std, 7.5)
-            if pitch_rng > 12.0:
-                return ("steadiness_pitch_erratic", "warning", "pitch_range_p90_p10_semitones", pitch_rng, 12.0)
-            return ("steadiness_pitch_erratic", "warning", "pitch_std_semitones", pitch_std, 5.5)
+            if pitch_rng > 13.8:
+                return ("steadiness_pitch_erratic", "warning", "pitch_range_p90_p10_semitones", pitch_rng, 13.8)
+            return ("steadiness_pitch_erratic", "warning", "pitch_std_semitones", pitch_std, 5.8)
 
         assert metrics is not None
         return ("clarity_low", "warning", "clarity_index", float(metrics.clarity_index), 0.65)
@@ -361,16 +361,16 @@ class CoachingPolicy:
             dsp_fail = (
                 acoustic.rms_drop_db >= 9.0
                 or acoustic.rms_std_dbfs > 7.5
-                or acoustic.pitch_std_semitones > 5.5
-                or acoustic.pitch_range_p90_p10_semitones > 12.0
+                or acoustic.pitch_std_semitones > 5.8
+                or acoustic.pitch_range_p90_p10_semitones > 13.8
             )
             if dsp_fail:
                 if self._dsp_steadiness_fail_since_ms is None:
                     self._dsp_steadiness_fail_since_ms = t_ms
                 dsp_extreme = (
                     acoustic.rms_drop_db >= 11.0
-                    or acoustic.pitch_range_p90_p10_semitones >= 13.5
-                    or acoustic.pitch_std_semitones >= 6.5
+                    or acoustic.pitch_range_p90_p10_semitones >= 14.5
+                    or acoustic.pitch_std_semitones >= 6.8
                 )
                 dsp_sustained = (t_ms - self._dsp_steadiness_fail_since_ms) >= self.dsp_mild_sustain_ms
                 steadiness_fast_eligible = dsp_extreme or dsp_sustained

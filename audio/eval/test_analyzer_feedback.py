@@ -160,6 +160,34 @@ class TestStage2Analyzer(unittest.TestCase):
         self.assertIn("filler_word", types)
         self.assertTrue(all(ev["source"] == "audio" for ev in loaded))
 
+    def test_tts_mute_excluded_from_rolling_wpm_prevents_fake_slow_pace(self) -> None:
+        analyzer = RollingAnalyzer(window_ms=8000)
+        # 11 words spoken across 5,500 ms ungated inside an 8,000 ms window (2,500 ms TTS mute) = 120.0 WPM
+        policy = CoachingPolicy()
+        for t_ms in (8000, 10000, 12000):
+            m = analyzer.evaluate(
+                t_ms=t_ms,
+                acoustic=_make_acoustic(t_ms=t_ms),
+                transcript=_make_transcript(t_ms=t_ms, effective_window_ms=8000, word_count=11),
+                gated_tts_ms=2500,
+            )
+            self.assertTrue(m.has_sufficient_speech)
+            self.assertAlmostEqual(m.wpm, 120.0, delta=0.5)
+            self.assertTrue(m.pace_passed)
+            self.assertIsNone(policy.on_hop(m))
+
+        self.assertEqual([e for e in policy.delivered_events if e.dimension == "pace"], [])
+
+        # When TTS mute leaves < 4,000 ms ungated speech in the window, rate gates stay neutral.
+        m_insufficient = analyzer.evaluate(
+            t_ms=14000,
+            acoustic=_make_acoustic(t_ms=14000),
+            transcript=_make_transcript(t_ms=14000, effective_window_ms=8000, word_count=7),
+            gated_tts_ms=4500,
+        )
+        self.assertFalse(m_insufficient.has_sufficient_speech)
+        self.assertTrue(m_insufficient.pace_passed)
+
 
 class TestStage3FeedbackPolicy(unittest.TestCase):
     def setUp(self) -> None:

@@ -230,12 +230,26 @@ def evaluate_fixture(
     acoustic_history: list[AcousticFeatures] = []
     metrics_history: list[DimensionMetrics] = []
     voiced_rms_win: deque[tuple[int, float]] = deque()
+    gated_tts_frames: deque[tuple[int, int]] = deque()
     first_speech_ms: int | None = None
     last_speech_ms: int | None = None
     last_dsp_tick_ms = -250
 
+    def _gated_ms_in_win(start_ms: int, end_ms: int) -> int:
+        total = 0
+        for t, dur in gated_tts_frames:
+            ov = min(end_ms, t + dur) - max(start_ms, t)
+            if ov > 0:
+                total += ov
+        return total
+
     t_wall_start = time.perf_counter()
     for frame in frames:
+        if run_stage_2_3 and echo_gate is not None and echo_gate.is_mic_muted(frame.t_ms):
+            gated_tts_frames.append((frame.t_ms, frame.duration_ms))
+            prune_before = frame.t_ms - max(window_ms * 3, 30000)
+            while gated_tts_frames and gated_tts_frames[0][0] < prune_before:
+                gated_tts_frames.popleft()
         feats = extractor.process_frame(frame)
         acoustic_history.append(feats)
         if feats.is_speech:
@@ -282,6 +296,7 @@ def evaluate_fixture(
                 transcript=tw,
                 recent_pauses=extractor.pauses,
                 voiced_rms_mean_dbfs=mean_rms,
+                gated_tts_ms=_gated_ms_in_win(tw.window_start_ms, tw.window_end_ms),
             )
             metrics_history.append(dm)
             policy.on_hop(
@@ -294,7 +309,7 @@ def evaluate_fixture(
     final_tw = stt.flush(end_t_ms)
     if run_stage_2_3 and analyzer is not None and policy is not None and acoustic_history:
         last_feats = acoustic_history[-1]
-        if not metrics_history or metrics_history[-1].t_ms < end_t_ms:
+        if not metrics_history or (end_t_ms - metrics_history[-1].t_ms) >= 500:
             mean_rms = (
                 sum(v for _, v in voiced_rms_win) / len(voiced_rms_win)
                 if voiced_rms_win
@@ -306,6 +321,7 @@ def evaluate_fixture(
                 transcript=final_tw,
                 recent_pauses=extractor.pauses,
                 voiced_rms_mean_dbfs=mean_rms,
+                gated_tts_ms=_gated_ms_in_win(final_tw.window_start_ms, final_tw.window_end_ms),
             )
             metrics_history.append(dm)
             policy.on_hop(

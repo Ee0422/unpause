@@ -517,6 +517,108 @@ class TestAudioPipelineIntegration(unittest.TestCase):
         self.assertLessEqual(um_count, 3)
         self.assertEqual(words_text[-4:], ["we", "the", "the", "built"])
 
+    def test_expressive_600ms_dip_immune_vs_2000ms_sustained_drop_triggers(self) -> None:
+        def _write_dip_wav(path: Path, dip_s: float) -> None:
+            sr = SAMPLE_RATE_HZ
+            n_pre = int(round(6.5 * sr))
+            n_dip = int(round(dip_s * sr))
+            n_post = int(round((12.0 - 6.5 - dip_s) * sr))
+
+            def _tone(n: int, dbfs: float, offset_s: float) -> np.ndarray:
+                t = (np.arange(n, dtype=np.float64) / sr) + offset_s
+                sig = np.sin(2.0 * math.pi * 180.0 * t) + 0.35 * np.sin(2.0 * math.pi * 360.0 * t)
+                rms = float(np.sqrt(np.mean(sig * sig)))
+                return (sig * ((10.0 ** (dbfs / 20.0)) / rms)).astype(np.float32)
+
+            pcm = np.concatenate(
+                [
+                    _tone(n_pre, -16.0, 0.0),
+                    _tone(n_dip, -28.0, 6.5),
+                    _tone(n_post, -16.0, 6.5 + dip_s),
+                ]
+            )
+            pcm = np.clip(pcm, -1.0, 1.0)
+            with wave.open(str(path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes((pcm * 32767.0).astype(np.int16).tobytes())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            brief_wav = Path(tmp) / "brief_600ms_dip.wav"
+            sustained_wav = Path(tmp) / "sustained_2000ms_drop.wav"
+            _write_dip_wav(brief_wav, 0.6)
+            _write_dip_wav(sustained_wav, 2.0)
+
+            gate_a = HalfDuplexEchoGate(tail_guard_ms=400)
+            pipe_a = AudioCoachPipeline(
+                vad_backend="energy",
+                tts_backend=MockTTSBackend(echo_gate=gate_a),
+                echo_gate=gate_a,
+                stt=_RecordingSTT(model=_FakeFastWhisperModel()),
+                async_stt=False,
+                quiet=True,
+            )
+            sum_a = pipe_a.run(WavReplaySource(brief_wav, realtime=False), output_path=None)
+            self.assertEqual([a for a in sum_a["alerts"] if a["dimension"] == "steadiness"], [])
+            self.assertLess(max(m.rms_drop_db for m in pipe_a.metrics_history), 9.0)
+
+            gate_b = HalfDuplexEchoGate(tail_guard_ms=400)
+            pipe_b = AudioCoachPipeline(
+                vad_backend="energy",
+                tts_backend=MockTTSBackend(echo_gate=gate_b),
+                echo_gate=gate_b,
+                stt=_RecordingSTT(model=_FakeFastWhisperModel()),
+                async_stt=False,
+                quiet=True,
+            )
+            sum_b = pipe_b.run(WavReplaySource(sustained_wav, realtime=False), output_path=None)
+            self.assertGreaterEqual(max(m.rms_drop_db for m in pipe_b.metrics_history), 9.0)
+            self.assertIn("steadiness_volume_drop", [a["reason_code"] for a in sum_b["alerts"]])
+
+    def test_pipeline_tts_mute_window_preserves_rolling_wpm(self) -> None:
+        class _Steady120WpmModel:
+            def transcribe(self, audio_slice: np.ndarray, **kwargs):
+                dur_s = float(audio_slice.size) / float(SAMPLE_RATE_HZ)
+                word_pool = ("alpha", "bravo", "charlie", "delta", "echo", "foxtrot")
+                words = []
+                idx = 0
+                t = 0.10
+                while t + 0.30 < dur_s:
+                    words.append(_FakeWord(word_pool[idx % len(word_pool)], t, t + 0.30, 0.95))
+                    idx += 1
+                    t += 0.46  # ~130 WPM nominal, ~110-125 WPM after seam/lookahead
+                return [_FakeSegment(words)], None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wav_path = Path(tmp) / "steady_120wpm_mute.wav"
+            _write_tone_wav(wav_path, duration_s=14.0)
+
+            gate = HalfDuplexEchoGate(tail_guard_ms=400)
+            tts = MockTTSBackend(echo_gate=gate)
+            stt = _RecordingSTT(model=_Steady120WpmModel(), window_ms=8000, hop_ms=2000)
+            pipeline = AudioCoachPipeline(
+                vad_backend="energy",
+                tts_backend=tts,
+                echo_gate=gate,
+                stt=stt,
+                async_stt=False,
+                quiet=True,
+            )
+            # 2,500 ms mute window: [4000, 6100] + 400 ms tail = [4000, 6500) ms
+            source = _ScheduledTtsReplaySource(
+                wav_path=wav_path,
+                echo_gate=gate,
+                tts_start_ms=4000,
+                tts_end_ms=6100,
+            )
+            summary = pipeline.run(source=source, output_path=None)
+
+            suff_wpms = [m.wpm for m in pipeline.metrics_history if m.has_sufficient_speech]
+            self.assertGreater(len(suff_wpms), 0)
+            self.assertTrue(all(w >= 105.0 for w in suff_wpms), msg=f"WPM dipped below 105: {suff_wpms}")
+            self.assertEqual([a for a in summary["alerts"] if a["reason_code"] == "pace_too_slow"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

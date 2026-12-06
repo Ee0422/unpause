@@ -12,6 +12,7 @@ import math
 import os
 import sys
 import time
+import zlib
 from typing import Any, Literal
 
 import numpy as np
@@ -393,11 +394,32 @@ class ChunkedEnglishSTT:
             logger.warning("ChunkedEnglishSTT decode failed at %d ms: %s", t_now_ms, exc)
             return
 
+        segments = list(raw_segments)
+        if len(segments) >= 2:
+            joined_text = " ".join(str(getattr(s, "text", "")).strip() for s in segments).strip()
+            if len(joined_text) >= 60:
+                encoded = joined_text.encode("utf-8")
+                comp_ratio = len(encoded) / float(max(1, len(zlib.compress(encoded))))
+                if comp_ratio > 2.4:
+                    dropped = sum(len(getattr(s, "words", None) or []) for s in segments)
+                    self._loop_tokens_dropped += dropped
+                    self._decode_calls += 1
+                    self._total_stt_compute_s += time.perf_counter() - t0
+                    logger.warning(
+                        "ChunkedEnglishSTT discarded multi-segment repetition loop at %d ms (comp_ratio=%.2f)",
+                        t_now_ms,
+                        comp_ratio,
+                    )
+                    return
+
         safe_end_ms = t_now_ms if final else max(slice_start_ms, t_now_ms - self.right_lookahead_ms)
         decoded_words: list[WordToken] = []
         last_norm: str | None = None
         identical_run = 0
-        for seg in raw_segments:
+        for seg in segments:
+            avg_lp = getattr(seg, "avg_logprob", None)
+            if avg_lp is not None and float(avg_lp) < -1.25:
+                continue
             seg_lower = str(getattr(seg, "text", "")).strip().lower()
             if (
                 "thank you for watching" in seg_lower
@@ -435,6 +457,12 @@ class ChunkedEnglishSTT:
                 if start_ms != unclamped_start_ms or end_ms != unclamped_end_ms:
                     self._clamped_word_timestamps += 1
                 if not final and ((start_ms + end_ms) / 2.0) > safe_end_ms:
+                    continue
+                if (
+                    decoded_words
+                    and start_ms == end_ms == decoded_words[-1].start_ms
+                    and norm == normalize_token(decoded_words[-1].word)
+                ):
                     continue
                 decoded_words.append(
                     WordToken(word=cleaned, start_ms=start_ms, end_ms=end_ms, probability=prob)
@@ -503,6 +531,10 @@ class ChunkedEnglishSTT:
         if self._buffer_end_ms is not None and frame.t_ms > self._buffer_end_ms:
             gap_ms = frame.t_ms - self._buffer_end_ms
             if gap_ms >= 500:
+                if self._voiced_frames_in_hop > 0 or (
+                    self._last_voiced_ms is not None and self._last_commit_ms < self._last_voiced_ms
+                ):
+                    self._decode_and_stitch(t_now_ms=self._buffer_end_ms, final=True)
                 self._audio_chunks.clear()
                 self._buffered_samples = 0
                 self._buffer_start_ms = frame.t_ms

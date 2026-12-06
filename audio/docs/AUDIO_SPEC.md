@@ -72,7 +72,7 @@ audio/schemas.py  (leaf typed contracts; zero sibling imports)
 |---|---|---|---|---|---|
 | **1A: Acoustic DSP** | VAD (`silero-vad` ONNX or pure-NumPy energy+ZCR fallback; never source-compiled `webrtcvad`) | `32 ms` (`512` samples) | `32 ms` | `< 5 ms` / frame | **Telemetry `< 500 ms`** |
 | **1A: Acoustic DSP** | RMS Loudness (`dBFS`) | `32 ms` frame (`8,000 ms` rolling stats) | `32 ms` frame / `250 ms` fast-path DSP tick | `< 2 ms` / frame | `< 500 ms` |
-| **1A: Acoustic DSP** | Pitch F0 (`semitones`) | `64 ms` (`1,024` samples), `[75, 400] Hz`, periodicity `>= 0.60`, 3-frame median filter | `32 ms` / `250 ms` fast-path DSP tick | `< 10 ms` / frame | `< 500 ms` |
+| **1A: Acoustic DSP** | Pitch F0 (`semitones`) | `64 ms` (`1,024` samples), `[75, 400] Hz`, periodicity `>= 0.75`, 3-frame median filter | `32 ms` / `250 ms` fast-path DSP tick | `< 10 ms` / frame | `< 500 ms` |
 | **1B: English STT** | `faster-whisper` (`tiny.en` `int8` CPU default; optional `small.en` `float16` CUDA) | Up to `4,000 ms` active speech + `1,500 ms` left context overlap | `2,000 ms` CPU (`1,000 ms` CUDA) | `<= 800 ms` / hop (**RTF < 0.50**) | `<= 2,800 ms` post-speech |
 | **1B: Disfluency** | Hesitation prompt + contextual `"so"` + repetition detector + loop guard | `8,000 ms` stitched word buffer | `2,000 ms` CPU (`1,000 ms` CUDA) | `< 5 ms` | Included in Stage 2 |
 | **2: Analysis** | Rolling 4-dimension evaluator + `SessionScore` | `8,000 ms` (`8.0 s`) rolling window | `2,000 ms` STT hop + `250 ms` DSP tick | **`< 50 ms`** | `< 50 ms` after STT |
@@ -97,7 +97,7 @@ To counter Whisper's default removal of disfluencies, silence hallucinations, an
 
 ### 3.4 Minimum Active-Speech Gate for Scoring & Alerting
 To avoid noisy ratios on nearly empty windows (e.g., session start `< 4 s` or long silence), Stage 2 sets `has_sufficient_speech = True` **only when all** hold:
-- `effective_window_ms >= 4,000` (where `effective_window_ms = min(window_ms, t_now_ms - first_speech_ms)` once speech begins, clamped to `[0, 10_000]`)
+- `ungated_window_ms >= 4,000` (where `effective_window_ms = min(window_ms, t_now_ms - first_speech_ms)` once speech begins, and `ungated_window_ms = effective_window_ms - gated_tts_ms` excludes frames muted by `HalfDuplexEchoGate` so TTS playback never artificially depresses WPM)
 - `voiced_ratio >= 0.30` (fraction of `32 ms` frames with `is_speech == True` inside `effective_window_ms`)
 - `word_count >= 5` (required for `pace`, `fluency` rate checks, and `clarity`)
 - `voiced_frame_count >= 40` (`>= 1.28 s` of voiced speech inside the 10 s window, required for `steadiness` F0/RMS variance)
@@ -124,8 +124,8 @@ $$\text{SessionScore}_{0..100} = 0.30 \cdot S_{\text{fluency}} + 0.25 \cdot S_{\
 ### 5.1 Pace Control (`pace`)
 *Research basis: Conversational & presentation English averages ~130–160 WPM; intelligibility and listener comprehension degrade above ~180–190 WPM or below ~100–110 WPM (Tauroza & Allison, 1990; Goldman-Eisler, 1968; Yuan et al., 2006).*
 
-- **Metrics (over `effective_window_s = effective_window_ms / 1000.0`):**
-  $$\text{wpm} = \frac{\text{word\_count}}{\max(\text{effective\_window\_s}, 1.0)} \times 60$$
+- **Metrics (over `ungated_window_s = max(ungated_window_ms / 1000.0, 1.0)`):**
+  $$\text{wpm} = \frac{\text{word\_count}}{\text{ungated\_window\_s}} \times 60$$
   $$\text{articulation\_wpm} = \frac{\text{word\_count}}{\max(\text{voiced\_speech\_s}, 0.5)} \times 60$$
   where `voiced_speech_s` sums only non-pause speech intervals (excluding VAD silences `>= 250 ms`).
 - **Bands:**
@@ -170,20 +170,20 @@ $$\text{SessionScore}_{0..100} = 0.30 \cdot S_{\text{fluency}} + 0.25 \cdot S_{\
   $$S_{\text{fluency}} = \operatorname{clip}\!\left(100 - 400 \cdot \text{filler\_ratio} - 15 \cdot \text{repetition\_count} - 25 \cdot \max\!\left(0,\, \frac{\text{longest\_pause\_ms} - 1000}{1000}\right) - 10 \cdot \text{unnatural\_pause\_count},\; 0,\; 100\right)$$
 
 ### 5.3 Vocal Steadiness (`steadiness`)
-*Research basis: Converting F0 to semitones relative to the speaker's local median normalizes out biological pitch differences between male (~85–155 Hz) and female (~165–255 Hz) voices. Healthy conversational English F0 standard deviation is ~1.5–4.0 semitones, whereas erratic vocal stress/cracking exceeds ~5.5 semitones or ~12 semitones p90–p10 span; sustained trailing loudness drops >= 8–9 dB indicate vocal fade-out (Traunmüller & Eriksson, 1995; Hincks, 2005; Rosenberg & Hirschberg, 2009).*
+*Research basis: Converting F0 to semitones relative to the speaker's local median normalizes out biological pitch differences between male (~85–155 Hz) and female (~165–255 Hz) voices. Healthy conversational English F0 standard deviation is ~1.5–4.0 semitones (up to ~5.5 st in expressive narration), whereas erratic vocal stress/cracking exceeds `5.8` semitones or `13.8` semitones p90–p10 span; sustained trailing loudness drops `>= 9.0 dB` over `>= 1.6 s` indicate vocal fade-out (Traunmüller & Eriksson, 1995; Hincks, 2005; Rosenberg & Hirschberg, 2009).*
 
 - **Within-Window Pitch Normalization (No Warm-Up Required):**
-  For all valid voiced frames (`is_speech == True`, `75.0 <= f_hz <= 400.0`, `periodicity >= 0.60`) inside the current `10.0 s` window, compute the rolling window median $f_{\text{med}} = \operatorname{median}(\{f_i\})$ and transform every voiced frame into relative semitones:
+  For all valid voiced frames (`is_speech == True`, `75.0 <= f_hz <= 400.0`, `periodicity >= 0.75`) inside the current `8.0 s` window, compute the rolling window median $f_{\text{med}} = \operatorname{median}(\{f_i\})$ and transform every voiced frame into relative semitones:
   $$\Delta s_i = 12 \cdot \log_2\!\left(\frac{f_i}{f_{\text{med}}}\right)$$
 - **Metrics:**
-  - `pitch_std_semitones`: standard deviation of $\{\Delta s_i\}$ across voiced frames in the `10.0 s` window.
-  - `pitch_range_p90_p10_semitones`: $P_{90}(\Delta s) - P_{10}(\Delta s)$ in the `10.0 s` window.
+  - `pitch_std_semitones`: standard deviation of $\{\Delta s_i\}$ across voiced frames in the `8.0 s` window.
+  - `pitch_range_p90_p10_semitones`: $P_{90}(\Delta s) - P_{10}(\Delta s)$ in the `8.0 s` window.
   - `rms_dbfs`: per-frame loudness $20 \cdot \log_{10}(\max(\text{rms}, 10^{-6}))$, clipped to `[-120.0, 0.0]`.
-  - `rms_mean_dbfs` and `rms_std_dbfs`: mean and std dev across voiced frames in the `10.0 s` window.
-  - `rms_drop_db`: maximum positive drop $\max_j \left(P_{75}(\text{rms\_dbfs}_{\text{win}}) - \operatorname{mean}(\text{voiced\_rms}_{j..j+19})\right)$ comparing the rolling `75th` percentile voiced level against any contiguous 20-voiced-frame (`~640 ms`) sub-span inside the `8,000 ms` window (requires `>= 25` voiced frames).
+  - `rms_mean_dbfs`: mean across voiced frames in the `8.0 s` window; `rms_std_dbfs`: std dev of 16-frame (`~512 ms`) smoothed voiced RMS blocks so brief consonant-vs-vowel contrast does not inflate steadiness variance.
+  - `rms_drop_db`: maximum sustained drop $\max_j \left(\operatorname{median}(\text{rms\_dbfs}_{\text{win}}) - \operatorname{mean}(\text{voiced\_rms}_{j..j+49})\right)$ comparing the rolling median voiced level against any contiguous 50-voiced-frame (`~1,600 ms`) sub-span inside the `8,000 ms` window (requires `>= 50` voiced frames) so brief `~0.5–0.6 s` expressive dips are ignored.
 - **Thresholds:**
-  - **Optimal:** `1.2 <= pitch_std_semitones <= 4.5`, `pitch_range_p90_p10_semitones <= 10.0`, `rms_std_dbfs <= 5.5 dB`, `rms_drop_db < 7.0 dB`
-  - **Fail — Pitch Instability (`steadiness_pitch_erratic`):** `pitch_std_semitones > 5.5` **OR** `pitch_range_p90_p10_semitones > 12.0`
+  - **Optimal:** `1.2 <= pitch_std_semitones <= 4.5`, `pitch_range_p90_p10_semitones <= 11.0`, `rms_std_dbfs <= 5.5 dB`, `rms_drop_db < 7.0 dB`
+  - **Fail — Pitch Instability (`steadiness_pitch_erratic`):** `pitch_std_semitones > 5.8` **OR** `pitch_range_p90_p10_semitones > 13.8`
   - **Fail — Loudness Instability / Fade (`steadiness_volume_drop`):** `rms_std_dbfs > 7.5 dB` **OR** `rms_drop_db >= 9.0 dB`
   - *(Extreme monotone `< 0.7 semitones` penalizes display `S_steadiness` only and does **not** trigger real-time TTS interruption, preventing false alarms on calm flat speakers.)*
 - **Display Sub-Score (`0–100`):**
@@ -214,7 +214,7 @@ $$\text{SessionScore}_{0..100} = 0.30 \cdot S_{\text{fluency}} + 0.25 \cdot S_{\
 - **Extreme breach (Option E fast trigger):** fires after **1 hop** (or immediately on the `250 ms` fast-path DSP tick) when severity clearly crosses extreme thresholds:
   - `pace`: `wpm >= 195.0` or `articulation_wpm >= 240.0`
   - `fluency_filler`: (`fillers_per_min >= 20.0` and `filler_ratio >= 0.12`) or `repetition_count >= 3`
-  - `steadiness`: `rms_drop_db >= 11.0` or `pitch_range_p90_p10_semitones >= 13.5` or `pitch_std_semitones >= 6.5`
+  - `steadiness`: `rms_drop_db >= 11.0` or `pitch_range_p90_p10_semitones >= 14.5` or `pitch_std_semitones >= 6.8`
   - `clarity`: `clarity_index < 0.50` or `mean_word_confidence < 0.40`
 
 ### 6.2 Discrete Pause Persistence (`fluency_long_pause`)

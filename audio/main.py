@@ -88,6 +88,7 @@ class AudioCoachPipeline:
         self._stt_thread: threading.Thread | None = None
 
         self._voiced_rms_win: deque[tuple[int, float]] = deque()
+        self._gated_tts_frames: deque[tuple[int, int]] = deque()
         self._last_feats: AcousticFeatures | None = None
         self._latest_frame_t_ms = 0
         self._end_t_ms = 0
@@ -126,6 +127,14 @@ class AudioCoachPipeline:
         self._stop_event.set()
         if self._active_source is not None:
             self._active_source.stop()
+
+    def _gated_ms_in_window(self, start_ms: int, end_ms: int) -> int:
+        total = 0
+        for t, dur in self._gated_tts_frames:
+            overlap = min(end_ms, t + dur) - max(start_ms, t)
+            if overlap > 0:
+                total += overlap
+        return total
 
     def _collect_diagnostics(self, source: AudioSource | None = None) -> dict[str, int]:
         src = source if source is not None else self._active_source
@@ -182,12 +191,14 @@ class AudioCoachPipeline:
         mean_rms: float,
     ) -> None:
         with self._lock:
+            gated_ms = self._gated_ms_in_window(tw.window_start_ms, tw.window_end_ms)
             dm = self.analyzer.evaluate(
                 t_ms=tw.window_end_ms,
                 acoustic=feats,
                 transcript=tw,
                 recent_pauses=self.extractor.pauses,
                 voiced_rms_mean_dbfs=mean_rms,
+                gated_tts_ms=gated_ms,
             )
             self._metrics_history.append(dm)
             self.exporter.record_pauses(self.extractor.pauses)
@@ -254,6 +265,7 @@ class AudioCoachPipeline:
         self._stop_event.clear()
         self._active_source = source
         self._voiced_rms_win.clear()
+        self._gated_tts_frames.clear()
         self._last_feats = None
         self._latest_frame_t_ms = 0
         self._end_t_ms = 0
@@ -298,6 +310,10 @@ class AudioCoachPipeline:
                     feats = self.extractor.process_frame(gated_frame)
                     self._last_feats = feats
                     with self._lock:
+                        self._gated_tts_frames.append((frame.t_ms, frame.duration_ms))
+                        prune_before = frame.t_ms - max(self.window_ms * 3, 30000)
+                        while self._gated_tts_frames and self._gated_tts_frames[0][0] < prune_before:
+                            self._gated_tts_frames.popleft()
                         # Reset natural-gap silence timer during TTS playback + tail guard.
                         self.policy.on_vad_frame(
                             t_ms=frame.t_ms,
@@ -375,13 +391,15 @@ class AudioCoachPipeline:
                     else self._last_feats.rms_dbfs
                 )
                 with self._lock:
-                    if not self._metrics_history or self._metrics_history[-1].t_ms < self._end_t_ms:
+                    if not self._metrics_history or (self._end_t_ms - self._metrics_history[-1].t_ms) >= 500:
+                        gated_ms = self._gated_ms_in_window(final_tw.window_start_ms, final_tw.window_end_ms)
                         dm = self.analyzer.evaluate(
                             t_ms=self._end_t_ms,
                             acoustic=self._last_feats,
                             transcript=final_tw,
                             recent_pauses=self.extractor.pauses,
                             voiced_rms_mean_dbfs=mean_rms,
+                            gated_tts_ms=gated_ms,
                         )
                         self._metrics_history.append(dm)
                         self.exporter.record_hop(dm)
