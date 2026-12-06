@@ -1107,6 +1107,16 @@ export default function PracticeRoom() {
             : "";
 
   const activeSavedEntry = savedDebriefs.find((d) => d.id === activeSavedId);
+  const interviewStage: "opening" | "middle" | "closing" =
+    phase !== "live"
+      ? "opening"
+      : qIndex === 0 && !isFollowup && (turnStage === "asking" || (turnStage === "answering" && seconds < 12))
+        ? "opening"
+        : mode === "adaptive" &&
+            !hasMoreQuestions &&
+            (isFollowup || turnStage === "feedback" || (turnStage === "answering" && seconds >= 20))
+          ? "closing"
+          : "middle";
 
   useEffect(() => {
     const el = liveNotesBodyRef.current;
@@ -1129,6 +1139,7 @@ export default function PracticeRoom() {
           interviewerSpeaking={ttsActive}
           interviewerName={interviewerName}
           candidateTurn={phase === "live" && turnStage === "answering" && !ttsActive}
+          interviewStage={interviewStage}
           bridgeStatus={bridgeStatus}
           onBridgeOffline={() => setBridgeStatus("offline")}
           onRetryBridge={checkBridge}

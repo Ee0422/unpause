@@ -5,7 +5,16 @@ import {
   detectBrowserFaceSignals,
   getBrowserFaceLandmarkerState,
   initBrowserFaceLandmarker,
+  type BrowserMpResult,
+  type BrowserMpState,
 } from "@/lib/browser-mediapipe";
+import {
+  deriveLiveCoachFeedback,
+  deriveReviewCoachFeedback,
+  deriveSetupCoachFeedback,
+  type InterviewBeat,
+  type VideoCoachFeedback,
+} from "@/lib/video-coach-feedback";
 
 export type PracticePhase = "setup" | "live" | "review";
 
@@ -67,11 +76,18 @@ export interface VideoInterviewerReview {
 interface FrameResponse {
   ok: boolean;
   offline?: boolean;
+  t_ms?: number;
   calibrating?: boolean;
   adapted?: boolean;
   face_detected?: boolean;
   expression?: ExpressionState | null;
   gaze?: GazeState | null;
+  latest_nudge?: {
+    t_ms: number;
+    kind: string;
+    message: string;
+    severity: number;
+  } | null;
 }
 
 interface VideoCoachCameraProps {
@@ -84,12 +100,15 @@ interface VideoCoachCameraProps {
   interviewerName?: string;
   /** True while the floor is open for the candidate's answer. */
   candidateTurn?: boolean;
+  interviewStage?: InterviewBeat;
   bridgeStatus: "checking" | "online" | "offline";
   onBridgeOffline?: () => void;
   onRetryBridge?: () => void;
 }
 
 const SELF_VIEW_STORAGE_KEY = "unpause_hide_self_view";
+const COACH_HIDDEN_STORAGE_KEY = "unpause_hide_video_coach";
+const COACH_HOLD_MS = 1200;
 
 /**
  * What fills the camera tile when the candidate is not watching themselves:
@@ -165,6 +184,7 @@ export default function VideoCoachCamera({
   interviewerSpeaking = false,
   interviewerName = "Your interviewer",
   candidateTurn = false,
+  interviewStage = "middle",
   bridgeStatus,
   onBridgeOffline,
   onRetryBridge,
@@ -185,13 +205,17 @@ export default function VideoCoachCamera({
   const [preCheck, setPreCheck] = useState<FirstImpression | null>(null);
   const [preCheckError, setPreCheckError] = useState<string | null>(null);
   const [hud, setHud] = useState<FrameResponse | null>(null);
+  const [mpState, setMpState] = useState<BrowserMpState>(() => getBrowserFaceLandmarkerState());
+  const [setupSignal, setSetupSignal] = useState<BrowserMpResult | null>(null);
   // Hides the candidate's own video without stopping the camera, so eye contact
   // and framing are still observed. Remembered between sessions.
   const [selfViewHidden, setSelfViewHidden] = useState(false);
+  const [coachHidden, setCoachHidden] = useState(false);
 
   useEffect(() => {
     try {
       setSelfViewHidden(window.localStorage.getItem(SELF_VIEW_STORAGE_KEY) === "1");
+      setCoachHidden(window.localStorage.getItem(COACH_HIDDEN_STORAGE_KEY) === "1");
     } catch {}
   }, []);
 
@@ -200,6 +224,16 @@ export default function VideoCoachCamera({
       const next = !prev;
       try {
         window.localStorage.setItem(SELF_VIEW_STORAGE_KEY, next ? "1" : "0");
+      } catch {}
+      return next;
+    });
+  }, []);
+
+  const toggleCoachHidden = useCallback(() => {
+    setCoachHidden((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(COACH_HIDDEN_STORAGE_KEY, next ? "1" : "0");
       } catch {}
       return next;
     });
@@ -299,10 +333,36 @@ export default function VideoCoachCamera({
   }, [drawMirroredFrame]);
 
   useEffect(() => {
-    if (enabled && camStatus === "ready") {
-      void initBrowserFaceLandmarker();
-    }
+    if (!enabled || camStatus !== "ready") return;
+    let cancelled = false;
+    setMpState(getBrowserFaceLandmarkerState());
+    void initBrowserFaceLandmarker().then(() => {
+      if (!cancelled) {
+        setMpState(getBrowserFaceLandmarkerState());
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [enabled, camStatus]);
+
+  // Run lightweight on-device framing & presence checks during Setup without backend calls.
+  useEffect(() => {
+    if (!enabled || phase !== "setup" || camStatus !== "ready" || mpState !== "ready") {
+      setSetupSignal(null);
+      return;
+    }
+    const sampleSetup = () => {
+      const canvas = drawMirroredFrame();
+      if (!canvas) return;
+      setSetupSignal(detectBrowserFaceSignals(canvas));
+    };
+    sampleSetup();
+    const id = setInterval(sampleSetup, 350);
+    return () => {
+      clearInterval(id);
+    };
+  }, [enabled, phase, camStatus, mpState, drawMirroredFrame]);
 
   // Quietly observe video frames during live interview.
   useEffect(() => {
@@ -426,6 +486,60 @@ export default function VideoCoachCamera({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
+
+  const rawCoachFeedback: VideoCoachFeedback =
+    phase === "setup"
+      ? deriveSetupCoachFeedback(mpState, setupSignal)
+      : phase === "live"
+        ? deriveLiveCoachFeedback({
+            hud,
+            interviewerSpeaking,
+            interviewStage,
+            bridgeStatus,
+          })
+        : deriveReviewCoachFeedback();
+
+  const [displayedCoach, setDisplayedCoach] = useState<VideoCoachFeedback>(rawCoachFeedback);
+  const lastSwitchAtRef = useRef<number>(0);
+  const prevPhaseRef = useRef<PracticePhase>(phase);
+
+  useEffect(() => {
+    const phaseChanged = prevPhaseRef.current !== phase;
+    if (phaseChanged) {
+      prevPhaseRef.current = phase;
+    }
+
+    if (rawCoachFeedback.id === displayedCoach.id) {
+      if (
+        rawCoachFeedback.message !== displayedCoach.message ||
+        rawCoachFeedback.tone !== displayedCoach.tone ||
+        rawCoachFeedback.label !== displayedCoach.label
+      ) {
+        setDisplayedCoach(rawCoachFeedback);
+      }
+      return;
+    }
+
+    const now = Date.now();
+    const elapsed = now - lastSwitchAtRef.current;
+    const immediate =
+      phaseChanged ||
+      Boolean(rawCoachFeedback.urgent) ||
+      (Boolean(displayedCoach.urgent) && !rawCoachFeedback.urgent) ||
+      elapsed >= COACH_HOLD_MS;
+
+    if (immediate) {
+      lastSwitchAtRef.current = now;
+      setDisplayedCoach(rawCoachFeedback);
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      lastSwitchAtRef.current = Date.now();
+      setDisplayedCoach(rawCoachFeedback);
+    }, Math.max(0, COACH_HOLD_MS - elapsed));
+    return () => clearTimeout(timer);
+  }, [rawCoachFeedback, displayedCoach, phase]);
 
   if (!enabled) {
     return (
@@ -597,6 +711,40 @@ export default function VideoCoachCamera({
           </div>
           <p className="vc-precheck-note">{preCheckError || preCheck?.note}</p>
         </div>
+      )}
+
+      {/* Bottom pure-text coach feedback overlay (Setup & Live when camera is open) */}
+      {camStatus === "ready" && !(phase === "setup" && (preCheck || preCheckError)) && (
+        !coachHidden ? (
+          <div
+            className={`vc-coach-bar vc-coach-${displayedCoach.tone}`}
+            role="status"
+            aria-live="polite"
+          >
+            <div className="vc-coach-content">
+              <span className="vc-coach-dot" aria-hidden="true" />
+              <span className="vc-coach-tag">{displayedCoach.label}</span>
+              <span className="vc-coach-msg">{displayedCoach.message}</span>
+            </div>
+            <button
+              type="button"
+              className="vc-coach-hide"
+              onClick={toggleCoachHidden}
+              aria-label="Hide coach feedback"
+            >
+              Hide
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            className="vc-btn vc-coach-restore"
+            onClick={toggleCoachHidden}
+            aria-label="Show coach feedback"
+          >
+            Coach
+          </button>
+        )
       )}
     </div>
   );

@@ -2483,6 +2483,125 @@ main {
   text-transform: capitalize;
 }
 
+.vc-coach-bar {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 12px;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: var(--r-small);
+  background: rgba(20, 22, 26, 0.78);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  color: var(--paper);
+  transition: background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease);
+}
+
+.vc-coach-content {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.vc-coach-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: rgba(248, 246, 241, 0.65);
+}
+
+.vc-coach-tag {
+  flex: none;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.11);
+  color: rgba(248, 246, 241, 0.92);
+}
+
+.vc-coach-msg {
+  font-size: 12.5px;
+  line-height: 1.35;
+  color: rgba(248, 246, 241, 0.94);
+}
+
+.vc-coach-hide {
+  flex: none;
+  border: none;
+  background: transparent;
+  color: rgba(248, 246, 241, 0.72);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 4px;
+  cursor: pointer;
+}
+
+.vc-coach-hide:hover {
+  color: var(--paper);
+}
+
+.vc-coach-restore {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  z-index: 4;
+}
+
+.vc-coach-positive {
+  border-color: rgba(94, 234, 212, 0.30);
+}
+
+.vc-coach-positive .vc-coach-dot {
+  background: #5eead4;
+}
+
+.vc-coach-info {
+  border-color: rgba(125, 211, 252, 0.30);
+}
+
+.vc-coach-info .vc-coach-dot {
+  background: #7dd3fc;
+}
+
+.vc-coach-warn {
+  background: rgba(40, 32, 18, 0.84);
+  border-color: rgba(251, 191, 36, 0.42);
+}
+
+.vc-coach-warn .vc-coach-dot {
+  background: #fbbf24;
+}
+
+.vc-coach-warn .vc-coach-tag {
+  background: rgba(251, 191, 36, 0.18);
+  color: #fde68a;
+}
+
+.vc-coach-alert {
+  background: rgba(48, 20, 24, 0.88);
+  border-color: rgba(248, 113, 113, 0.52);
+}
+
+.vc-coach-alert .vc-coach-dot {
+  background: #f87171;
+}
+
+.vc-coach-alert .vc-coach-tag {
+  background: rgba(248, 113, 113, 0.22);
+  color: #fecaca;
+}
+
 /* ---------- interviewer debrief (post-session review) ---------- */
 
 .vc-review {
@@ -2852,7 +2971,7 @@ main {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  padding: 56px 24px 24px;
+  padding: 56px 24px 68px;
   text-align: center;
   background: radial-gradient(circle at 50% 42%, #2A2F38 0%, #1B1E24 70%);
 }
@@ -2919,6 +3038,10 @@ main {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .vc-coach-bar {
+    transition: none;
+  }
+
   .vc-presence-avatar.speaking::after,
   .st-turn-cue-wait .st-turn-dot {
     animation: none;

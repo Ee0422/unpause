@@ -2,6 +2,13 @@ import type { FaceLandmarker } from "@mediapipe/tasks-vision";
 
 export type BrowserMpState = "idle" | "loading" | "ready" | "failed";
 
+export interface BrowserFaceBox {
+  cx: number;
+  cy: number;
+  width: number;
+  height: number;
+}
+
 export interface BrowserMpResult {
   head_yaw_deg: number;
   head_pitch_deg: number;
@@ -12,6 +19,7 @@ export interface BrowserMpResult {
   brow_stress: number | null;
   pose_ok: boolean;
   blendshapes: Record<string, number>;
+  face_box?: BrowserFaceBox;
 }
 
 const TASKS_VISION_WASM_URL =
@@ -159,6 +167,25 @@ export function detectBrowserFaceSignals(
     return null;
   }
 
+  let minX = 1;
+  let maxX = 0;
+  let minY = 1;
+  let maxY = 0;
+  for (const pt of lms) {
+    const x = Math.max(0, Math.min(1, pt.x));
+    const y = Math.max(0, Math.min(1, pt.y));
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  }
+  const faceBox: BrowserFaceBox = {
+    cx: (minX + maxX) / 2,
+    cy: (minY + maxY) / 2,
+    width: Math.max(0, maxX - minX),
+    height: Math.max(0, maxY - minY),
+  };
+
   let yaw = 0;
   let pitch = 0;
   const matData = result.facialTransformationMatrixes?.[0]?.data;
@@ -218,6 +245,7 @@ export function detectBrowserFaceSignals(
       brow_stress: null,
       pose_ok: false,
       blendshapes: gazeBlendshapes,
+      face_box: faceBox,
     };
   }
 
@@ -255,5 +283,6 @@ export function detectBrowserFaceSignals(
     brow_stress: browStress,
     pose_ok: poseOk,
     blendshapes: gazeBlendshapes,
+    face_box: faceBox,
   };
 }

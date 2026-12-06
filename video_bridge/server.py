@@ -627,6 +627,24 @@ class CoachSession:
             self._start_voice()
         return True
 
+    def _process_coach_event_locked(self, e: dict[str, Any], now_s: float) -> None:
+        # video/coach.py GAZE_TIPS only defines "left" and "right", whereas
+        # CalibratedSignalTracker can emit "down", "up", or "off-frame".
+        if e.get("type") == "looking_away":
+            val = e.get("value") or {}
+            direction = str(val.get("direction") or "")
+            if direction not in ("left", "right"):
+                dur = float(val.get("duration_s") or 0.0)
+                msg = (
+                    "Center yourself in frame"
+                    if direction == "off-frame"
+                    else f"Eyes back to the camera - you looked {direction} for {dur:.1f}s"
+                )
+                self.coach._add_nudge(e.get("t_ms", 0), "gaze", msg, 0.5 if dur < 3 else 0.7)
+                return
+        self.coach.process(e, now_s)
+        self.coach.reinforce(e, now_s)
+
     def _drain_coach_events_locked(self, events_slice: list[dict[str, Any]], t_ms: int) -> int:
         outfit_focus = (
             self.modes["outfit"]
@@ -643,15 +661,13 @@ class CoachSession:
                 continue
             self.ratings.update(e["type"], e["value"])
             if self.modes["expression"] and not outfit_focus:
-                self.coach.process(e, now_s)
-                self.coach.reinforce(e, now_s)
+                self._process_coach_event_locked(e, now_s)
             elif self.modes["expression"] and outfit_focus:
                 self.pending_events.append((e, now_s))
 
         if not outfit_focus and self.pending_events and self.outfit_checked_at_ms >= 0:
             for e, e_s in self.pending_events:
-                self.coach.process(e, e_s)
-                self.coach.reinforce(e, e_s)
+                self._process_coach_event_locked(e, e_s)
             self.pending_events = []
 
         return self._outfit_focus_remaining_s(t_ms)
