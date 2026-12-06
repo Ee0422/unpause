@@ -560,6 +560,91 @@ class CoachSession:
                     self._stop_voice()
             return {"ok": True, "modes": dict(self.modes), "voice_active": self.voice is not None}
 
+    def _ensure_video_session_started_locked(
+        self,
+        segment: str | None,
+        observing: bool | None,
+    ) -> bool:
+        if self.active:
+            return True
+        if self._suppress_frame_autostart:
+            return False
+        self._reset_pipeline_state()
+        self.coach = FeedbackEngine()
+        self.ratings = RatingAggregator()
+        self.tracker.reset()
+        self.t0 = time.time()
+        self.calibrating = True
+        self.observing = bool(observing) if observing is not None else False
+        self.active = True
+        self.last_tips_check = 0
+        self.outfit_checked_at_ms = -999999
+        self.pending_events = []
+        self.current_segment = str(segment or "Practice")
+        self.segment_history = [(0, self.current_segment)]
+        if self.modes.get("voice", True):
+            self._start_voice()
+        return True
+
+    def _drain_coach_events_locked(self, events_slice: list[dict[str, Any]], t_ms: int) -> int:
+        outfit_focus = (
+            self.modes["outfit"]
+            and self.outfit_checked_at_ms >= 0
+            and (t_ms - self.outfit_checked_at_ms) < self.OUTFIT_FOCUS_MS
+        )
+        now_s = t_ms / 1000.0
+        for e in events_slice:
+            if e["type"] in ("looking_away", "gaze_state") and not self.modes["gaze"]:
+                continue
+            if e["type"] in ("distress_level", "distress_alarm") and not self.modes["distress"]:
+                continue
+            if e["type"] == "voice_state" and not self.modes["voice"]:
+                continue
+            self.ratings.update(e["type"], e["value"])
+            if self.modes["expression"] and not outfit_focus:
+                self.coach.process(e, now_s)
+                self.coach.reinforce(e, now_s)
+            elif self.modes["expression"] and outfit_focus:
+                self.pending_events.append((e, now_s))
+
+        if not outfit_focus and self.pending_events and self.outfit_checked_at_ms >= 0:
+            for e, e_s in self.pending_events:
+                self.coach.process(e, e_s)
+                self.coach.reinforce(e, e_s)
+            self.pending_events = []
+
+        return self._outfit_focus_remaining_s(t_ms)
+
+    def _build_frame_response_locked(
+        self,
+        t_ms: int,
+        cal_snap: dict[str, Any],
+        face_detected: bool,
+        focus_rem: int,
+    ) -> dict[str, Any]:
+        latest = self._latest_events_snapshot()
+        return {
+            "ok": True,
+            "t_ms": t_ms,
+            "segment": self.current_segment,
+            "calibrating": self.calibrating,
+            "observing": self.observing,
+            "adapted": cal_snap["adapted"],
+            "calibration_frames": cal_snap.get("samples", 0),
+            "face_detected": face_detected,
+            "expression": cal_snap["expression"] if self.modes["expression"] else None,
+            "gaze": cal_snap["gaze"] if self.modes["gaze"] else None,
+            "distress": latest.get("distress_level") if self.modes["distress"] else None,
+            "voice": latest.get("voice_state") if self.modes["voice"] else None,
+            "voice_active": self.voice is not None,
+            "outfit": self.last_outfit if self.modes["outfit"] else None,
+            "outfit_focus_remaining_s": focus_rem,
+            "latest_nudge": self._pick_nudge(focus_rem > 0),
+            "tips": self.coach.tips[-5:],
+            "report": self.ratings.report(),
+            "modes": dict(self.modes),
+        }
+
     def process_frame(
         self,
         jpeg_bytes: bytes,
@@ -567,24 +652,8 @@ class CoachSession:
         observing: bool | None = None,
     ) -> dict[str, Any]:
         with self._lock:
-            if not self.active:
-                if self._suppress_frame_autostart:
-                    return {"ok": True, "active": False, "ignored": True}
-                self._reset_pipeline_state()
-                self.coach = FeedbackEngine()
-                self.ratings = RatingAggregator()
-                self.tracker.reset()
-                self.t0 = time.time()
-                self.calibrating = True
-                self.observing = bool(observing) if observing is not None else False
-                self.active = True
-                self.last_tips_check = 0
-                self.outfit_checked_at_ms = -999999
-                self.pending_events = []
-                self.current_segment = str(segment or "Practice")
-                self.segment_history = [(0, self.current_segment)]
-                if self.modes.get("voice", True):
-                    self._start_voice()
+            if not self._ensure_video_session_started_locked(segment, observing):
+                return {"ok": True, "active": False, "ignored": True}
 
             frame = _decode_jpeg(jpeg_bytes)
             if frame is None:
@@ -613,56 +682,52 @@ class CoachSession:
                     self.ratings.update("voice_state", vs)
                     self.pipeline.emit(t_ms, "voice_state", vs)
 
-            outfit_focus = (
-                self.modes["outfit"]
-                and self.outfit_checked_at_ms >= 0
-                and (t_ms - self.outfit_checked_at_ms) < self.OUTFIT_FOCUS_MS
-            )
-            now_s = t_ms / 1000.0
-            for e in self.pipeline.events[self.last_tips_check:]:
-                if e["type"] in ("looking_away", "gaze_state") and not self.modes["gaze"]:
-                    continue
-                if e["type"] in ("distress_level", "distress_alarm") and not self.modes["distress"]:
-                    continue
-                if e["type"] == "voice_state" and not self.modes["voice"]:
-                    continue
-                self.ratings.update(e["type"], e["value"])
-                if self.modes["expression"] and not outfit_focus:
-                    self.coach.process(e, now_s)
-                    self.coach.reinforce(e, now_s)
-                elif self.modes["expression"] and outfit_focus:
-                    self.pending_events.append((e, now_s))
+            focus_rem = self._drain_coach_events_locked(self.pipeline.events[self.last_tips_check:], t_ms)
             self.last_tips_check = len(self.pipeline.events)
+            return self._build_frame_response_locked(
+                t_ms,
+                cal_snap,
+                face is not None or cal_snap["face_detected"],
+                focus_rem,
+            )
 
-            if not outfit_focus and self.pending_events and self.outfit_checked_at_ms >= 0:
-                for e, e_s in self.pending_events:
-                    self.coach.process(e, e_s)
-                    self.coach.reinforce(e, e_s)
-                self.pending_events = []
+    def process_signals(
+        self,
+        mp_result: dict[str, Any] | None,
+        segment: str | None = None,
+        observing: bool | None = None,
+    ) -> dict[str, Any]:
+        """Process pre-extracted browser MediaPipe signals without JPEG decoding."""
+        with self._lock:
+            if not self._ensure_video_session_started_locked(segment, observing):
+                return {"ok": True, "active": False, "ignored": True}
 
-            latest = self._latest_events_snapshot()
-            focus_rem = self._outfit_focus_remaining_s(t_ms)
-            return {
-                "ok": True,
-                "t_ms": t_ms,
-                "segment": self.current_segment,
-                "calibrating": self.calibrating,
-                "observing": self.observing,
-                "adapted": cal_snap["adapted"],
-                "calibration_frames": cal_snap.get("samples", 0),
-                "face_detected": face is not None or cal_snap["face_detected"],
-                "expression": cal_snap["expression"] if self.modes["expression"] else None,
-                "gaze": cal_snap["gaze"] if self.modes["gaze"] else None,
-                "distress": latest.get("distress_level") if self.modes["distress"] else None,
-                "voice": latest.get("voice_state") if self.modes["voice"] else None,
-                "voice_active": self.voice is not None,
-                "outfit": self.last_outfit if self.modes["outfit"] else None,
-                "outfit_focus_remaining_s": focus_rem,
-                "latest_nudge": self._pick_nudge(focus_rem > 0),
-                "tips": self.coach.tips[-5:],
-                "report": self.ratings.report(),
-                "modes": dict(self.modes),
-            }
+            t_ms = int((time.time() - self.t0) * 1000)
+            if observing is not None:
+                self.observing = bool(observing)
+            if segment and segment != self.current_segment:
+                self.current_segment = str(segment)
+                self.segment_history.append((max(0, t_ms), self.current_segment))
+
+            self.last_mp = mp_result
+            prev_tracker_len = len(self.tracker.events)
+            cal_snap = self.tracker.observe(mp_result, t_ms, observing=self.observing)
+            if self.calibrating and not cal_snap["calibrating"]:
+                self.calibrating = False
+                self.pipeline.end_calibration()
+
+            if self.modes["voice"] and self.voice is not None:
+                vs = self.voice.state()
+                if vs and not vs.get("calibrating"):
+                    self.ratings.update("voice_state", vs)
+
+            focus_rem = self._drain_coach_events_locked(self.tracker.events[prev_tracker_len:], t_ms)
+            return self._build_frame_response_locked(
+                t_ms,
+                cal_snap,
+                bool(cal_snap["face_detected"]),
+                focus_rem,
+            )
 
     def run_outfit_check(self, jpeg_bytes: bytes | None = None, content_type: str = "") -> dict[str, Any]:
         with self._lock:
@@ -998,7 +1063,7 @@ class CoachSession:
                 use_llm=True,
             )
             with open(os.path.join(session_out_abs, "video_features.json"), "w", encoding="utf-8") as f:
-                json.dump(pipeline_events, f, indent=2, ensure_ascii=False, default=_json_default)
+                json.dump(pipeline_events or tracker_events, f, indent=2, ensure_ascii=False, default=_json_default)
             with open(os.path.join(session_out_abs, "video_feedback.json"), "w", encoding="utf-8") as f:
                 json.dump(
                     {
@@ -1479,7 +1544,11 @@ def create_app(
         obs = None if obs_hdr is None else obs_hdr.strip().lower() in ("1", "true", "yes")
         sess = _session_for(request)
         if "application/json" in ctype.lower():
-            frame_res = sess.process_frame(_decode_to_jpeg_bytes(raw), segment=seg, observing=obs)
+            payload = json.loads(raw.decode("utf-8")) if raw else {}
+            if isinstance(payload, dict) and (payload.get("browser_mp") or "mp_result" in payload):
+                frame_res = sess.process_signals(payload.get("mp_result"), segment=seg, observing=obs)
+            else:
+                frame_res = sess.process_frame(_decode_to_jpeg_bytes(raw), segment=seg, observing=obs)
         else:
             frame_res = sess.process_frame(raw, segment=seg, observing=obs)
         return _json_response(frame_res)

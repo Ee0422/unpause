@@ -1,6 +1,11 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  detectBrowserFaceSignals,
+  getBrowserFaceLandmarkerState,
+  initBrowserFaceLandmarker,
+} from "@/lib/browser-mediapipe";
 
 export type PracticePhase = "setup" | "live" | "review";
 
@@ -254,10 +259,10 @@ export default function VideoCoachCamera({
     }
   }, [phase]);
 
-  const captureJpegBlob = useCallback((): Promise<Blob | null> => {
+  const drawMirroredFrame = useCallback((): HTMLCanvasElement | null => {
     const video = videoRef.current;
     if (!video || video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
-      return Promise.resolve(null);
+      return null;
     }
     if (!canvasRef.current) {
       canvasRef.current = document.createElement("canvas");
@@ -270,17 +275,30 @@ export default function VideoCoachCamera({
       canvas.height = targetH;
     }
     const ctx = canvas.getContext("2d");
-    if (!ctx) return Promise.resolve(null);
+    if (!ctx) return null;
     ctx.save();
     ctx.translate(targetW, 0);
     ctx.scale(-1, 1);
     ctx.drawImage(video, 0, 0, targetW, targetH);
     ctx.restore();
+    return canvas;
+  }, []);
 
+  const captureJpegBlob = useCallback((): Promise<Blob | null> => {
+    const canvas = drawMirroredFrame();
+    if (!canvas) {
+      return Promise.resolve(null);
+    }
     return new Promise((resolve) => {
       canvas.toBlob((blob) => resolve(blob), "image/jpeg", 0.72);
     });
-  }, []);
+  }, [drawMirroredFrame]);
+
+  useEffect(() => {
+    if (enabled && camStatus === "ready") {
+      void initBrowserFaceLandmarker();
+    }
+  }, [enabled, camStatus]);
 
   // Quietly observe video frames during live interview.
   useEffect(() => {
@@ -291,17 +309,37 @@ export default function VideoCoachCamera({
       if (cancelled || inFlightRef.current) return;
       inFlightRef.current = true;
       try {
-        const blob = await captureJpegBlob();
-        if (!blob || cancelled) return;
-        const res = await fetch("/api/video-coach/frame", {
-          method: "POST",
-          headers: {
+        const useBrowserMp = getBrowserFaceLandmarkerState() === "ready";
+        let headers: Record<string, string>;
+        let body: BodyInit;
+
+        if (useBrowserMp) {
+          const canvas = drawMirroredFrame();
+          if (!canvas || cancelled) return;
+          const mpResult = detectBrowserFaceSignals(canvas);
+          headers = {
+            "Content-Type": "application/json",
+            "X-Session-Id": sessionId,
+            "X-Coach-Segment": segmentLabel,
+            "X-Coach-Observing": "1",
+          };
+          body = JSON.stringify({ browser_mp: true, mp_result: mpResult });
+        } else {
+          const blob = await captureJpegBlob();
+          if (!blob || cancelled) return;
+          headers = {
             "Content-Type": "image/jpeg",
             "X-Session-Id": sessionId,
             "X-Coach-Segment": segmentLabel,
             "X-Coach-Observing": "1",
-          },
-          body: blob,
+          };
+          body = blob;
+        }
+
+        const res = await fetch("/api/video-coach/frame", {
+          method: "POST",
+          headers,
+          body,
         });
         const data: FrameResponse = await res.json();
         if (cancelled) return;
@@ -324,7 +362,7 @@ export default function VideoCoachCamera({
       cancelled = true;
       clearInterval(id);
     };
-  }, [enabled, phase, segmentLabel, sessionId, camStatus, bridgeStatus, captureJpegBlob, onBridgeOffline]);
+  }, [enabled, phase, segmentLabel, sessionId, camStatus, bridgeStatus, drawMirroredFrame, captureJpegBlob, onBridgeOffline]);
 
   const runFramingCheck = useCallback(async () => {
     if (checkingPre || bridgeStatus !== "online" || camStatus !== "ready") return;
