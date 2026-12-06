@@ -188,6 +188,113 @@ class TestStage2Analyzer(unittest.TestCase):
         self.assertFalse(m_insufficient.has_sufficient_speech)
         self.assertTrue(m_insufficient.pace_passed)
 
+    def test_leading_silence_excluded_from_pace_prevents_false_slow_cue(self) -> None:
+        analyzer = RollingAnalyzer(window_ms=8000)
+        policy = CoachingPolicy()
+
+        def _window_at(t_ms: int, words: list[WordToken]) -> TranscriptWindow:
+            win_start = max(0, t_ms - 8000)
+            return TranscriptWindow(
+                window_start_ms=win_start,
+                window_end_ms=t_ms,
+                effective_window_ms=min(8000, t_ms),
+                text=" ".join(w.word for w in words),
+                words=tuple(words),
+                disfluencies=(),
+                word_count=len(words),
+                filler_count=0,
+                repetition_count=0,
+                hedge_count=0,
+                mean_word_confidence=0.92,
+                language="en",
+            )
+
+        # 5 s of leading silence followed by normal 150 WPM speech starting at 7,000 ms (no pause events)
+        words_h1 = [WordToken(word="word", start_ms=7000 + i * 400, end_ms=7220 + i * 400, probability=0.92) for i in range(8)]
+        m1 = analyzer.evaluate(10200, _make_acoustic(10200, voiced_ratio=0.40, voiced_frame_count=60), _window_at(10200, words_h1))
+        self.assertGreaterEqual(m1.wpm, 120.0)
+        self.assertTrue(m1.pace_passed)
+        self.assertIsNone(policy.on_hop(m1))
+
+        words_h2 = [WordToken(word="word", start_ms=7000 + i * 400, end_ms=7220 + i * 400, probability=0.92) for i in range(12)]
+        m2 = analyzer.evaluate(11800, _make_acoustic(11800, voiced_ratio=0.55, voiced_frame_count=90), _window_at(11800, words_h2))
+        self.assertGreaterEqual(m2.wpm, 120.0)
+        self.assertTrue(m2.pace_passed)
+        self.assertIsNone(policy.on_hop(m2))
+        self.assertEqual([e for e in policy.delivered_events if e.dimension == "pace"], [])
+
+        # Sustained slow speech (~82.5 WPM across 8 s without >=1500 ms pauses) must still fail & cue slow pace
+        slow_events = []
+        for t_ms in (24000, 26000):
+            win_start = t_ms - 8000
+            slow_words = [
+                WordToken(word="word", start_ms=win_start + 100 + i * 700, end_ms=win_start + 300 + i * 700, probability=0.92)
+                for i in range(11)
+            ]
+            m_slow = analyzer.evaluate(t_ms, _make_acoustic(t_ms), _window_at(t_ms, slow_words))
+            self.assertLess(m_slow.wpm, 105.0)
+            self.assertFalse(m_slow.pace_passed)
+            ev = policy.on_hop(m_slow)
+            if ev is not None:
+                slow_events.append(ev)
+        self.assertTrue(any(e.reason_code == "pace_too_slow" for e in slow_events))
+
+    def test_turn_start_excludes_prior_turn_words_and_thinking_silence(self) -> None:
+        analyzer = RollingAnalyzer(window_ms=8000, trailing_lookahead_ms=500)
+        analyzer.set_turn_start(32500)
+
+        t_ms = 39800  # win_start = 31800, so turn_start (32500) is inside the 8 s window
+        prior_words = [
+            WordToken(word="prior", start_ms=31900, end_ms=32100, probability=0.92),
+            WordToken(word="done", start_ms=32150, end_ms=32350, probability=0.92),
+        ]
+        # 3.5 s thinking silence from 32500..36000, then 9 normal words across ~3.5 s (~154 WPM)
+        turn_words = [
+            WordToken(word="word", start_ms=36000 + i * 390, end_ms=36220 + i * 390, probability=0.92)
+            for i in range(9)
+        ]
+        tw = TranscriptWindow(
+            window_start_ms=31800,
+            window_end_ms=t_ms,
+            effective_window_ms=8000,
+            text=" ".join(w.word for w in (prior_words + turn_words)),
+            words=tuple(prior_words + turn_words),
+            disfluencies=(),
+            word_count=len(prior_words) + len(turn_words),
+            filler_count=0,
+            repetition_count=0,
+            hedge_count=0,
+            mean_word_confidence=0.92,
+            language="en",
+        )
+        m = analyzer.evaluate(t_ms, _make_acoustic(t_ms, voiced_ratio=0.45, voiced_frame_count=70), tw)
+        self.assertGreaterEqual(m.wpm, 120.0)
+        self.assertLessEqual(m.wpm, 180.0)
+        self.assertTrue(m.pace_passed)
+
+        # A 2-word warm-up burst right after turn_start must report 0.0 WPM (no noisy spike)
+        burst_words = [
+            WordToken(word="so", start_ms=36000, end_ms=36200, probability=0.92),
+            WordToken(word="basically", start_ms=36300, end_ms=36700, probability=0.92),
+        ]
+        tw_burst = TranscriptWindow(
+            window_start_ms=30000,
+            window_end_ms=37500,
+            effective_window_ms=8000,
+            text=" ".join(w.word for w in (prior_words + burst_words)),
+            words=tuple(prior_words + burst_words),
+            disfluencies=(),
+            word_count=len(prior_words) + len(burst_words),
+            filler_count=0,
+            repetition_count=0,
+            hedge_count=0,
+            mean_word_confidence=0.92,
+            language="en",
+        )
+        m_burst = analyzer.evaluate(37500, _make_acoustic(37500, voiced_ratio=0.45, voiced_frame_count=70), tw_burst)
+        self.assertEqual(m_burst.wpm, 0.0)
+        self.assertTrue(m_burst.pace_passed)
+
 
 class TestStage3FeedbackPolicy(unittest.TestCase):
     def setUp(self) -> None:

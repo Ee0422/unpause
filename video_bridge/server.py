@@ -8,6 +8,7 @@ any file inside audio/, video/, ai/, or stt/.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import base64
 from collections import deque
 from contextlib import asynccontextmanager
@@ -52,7 +53,7 @@ from interviewer import (  # noqa: E402
 )
 from review import build_interviewer_review, summarize_first_impression  # noqa: E402
 from signals import CalibratedSignalTracker  # noqa: E402
-from tts_engine import DEFAULT_VOICE_ID, get_tts_engine  # noqa: E402
+from tts_engine import DEFAULT_VOICE_ID, get_tts_engine, split_tts_sentences  # noqa: E402
 from video.coach import FeedbackEngine, RatingAggregator  # noqa: E402
 from video.detectors import (  # noqa: E402
     Baseline,
@@ -230,8 +231,10 @@ class CoachSession:
         self.video_enabled = True
         self.session_context = ""
         self.resume_text = ""
+        self.key_terms = ""
         self.turns: list[dict[str, Any]] = []
         self.active_turn: dict[str, Any] | None = None
+        self._live_turn_audio_start_ms: int | None = None
         self.interviewer_voice = True
         self.voice_id = DEFAULT_VOICE_ID
         self.calibrating = True
@@ -336,8 +339,63 @@ class CoachSession:
     def audio_devices(self) -> dict[str, Any]:
         return self.audio.list_devices()
 
+    def _live_camera_stats(self) -> dict[str, Any]:
+        with self._lock:
+            enabled = bool(self.video_enabled)
+            calibrating = bool(self.calibrating)
+            events = list(self.tracker.events)
+
+        if not enabled:
+            return {
+                "enabled": False,
+                "calibrating": False,
+                "eye_contact_pct": None,
+                "composed_pct": None,
+            }
+
+        post_gaze = [
+            e["value"]
+            for e in events
+            if e.get("type") == "gaze_state"
+            and isinstance(e.get("value"), dict)
+            and not e["value"].get("calibrating")
+        ]
+        eye_contact_pct = (
+            round((sum(1 for g in post_gaze if not g.get("away")) / len(post_gaze)) * 100)
+            if post_gaze
+            else None
+        )
+
+        reliable_expr = [
+            e["value"]
+            for e in events
+            if e.get("type") == "expression_state"
+            and isinstance(e.get("value"), dict)
+            and not e["value"].get("calibrating")
+            and e["value"].get("pose_reliable") is not False
+        ]
+        composed_pct = (
+            round(
+                (sum(1 for e in reliable_expr if e.get("state") in ("smile", "neutral")) / len(reliable_expr))
+                * 100
+            )
+            if reliable_expr
+            else None
+        )
+
+        return {
+            "enabled": True,
+            "calibrating": calibrating,
+            "eye_contact_pct": eye_contact_pct,
+            "composed_pct": composed_pct,
+        }
+
     def audio_state(self) -> dict[str, Any]:
-        return self.audio.poll()
+        with self._lock:
+            turn_start_ms = self._live_turn_audio_start_ms
+        res = self.audio.poll(turn_start_ms=turn_start_ms)
+        res["camera"] = self._live_camera_stats()
+        return res
 
     def push_audio_chunk(self, pcm_bytes: bytes, tts_playing: bool = False) -> dict[str, Any]:
         ok = self.audio.push_browser_audio(pcm_bytes, tts_playing=tts_playing)
@@ -357,6 +415,7 @@ class CoachSession:
         video_enabled: bool = True,
         context: str = "",
         resume_text: str = "",
+        key_terms: str = "",
         interviewer_voice: bool = True,
         spoken_delivery_cues: bool = True,
         cue_timing: str = "natural",
@@ -383,6 +442,7 @@ class CoachSession:
                 cue_timing=str(cue_timing or "natural"),
                 role=str(context or ""),
                 resume_text=str(effective_resume or ""),
+                key_terms=str(key_terms or ""),
                 output_path=audio_features_rel,
             )
 
@@ -403,12 +463,14 @@ class CoachSession:
             self.video_enabled = bool(video_enabled)
             self.audio_active = bool(audio_start_res and audio_start_res.get("ok"))
             self.session_context = str(context or "").strip()
+            self.key_terms = str(key_terms or "").strip()
             if resume_text:
                 self.resume_text = str(resume_text)[:1800]
             self.interviewer_voice = bool(interviewer_voice)
             self.voice_id = str(tts or DEFAULT_VOICE_ID)
             self.turns = []
             self.active_turn = None
+            self._live_turn_audio_start_ms = None
             self.last_tips_check = 0
             self.outfit_checked_at_ms = -999999
             self.last_outfit = None
@@ -651,6 +713,8 @@ class CoachSession:
         resume_text: str = "",
         count: int = 3,
         voice_id: str = DEFAULT_VOICE_ID,
+        focus: str = "mixed",
+        avoid_questions: list[str] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             stored_resume = self.resume_text
@@ -659,6 +723,8 @@ class CoachSession:
             role=role,
             resume_text=resume_text or stored_resume,
             count=count,
+            focus=focus,
+            avoid_questions=avoid_questions,
         )
         if res.get("questions"):
             self.tts_engine.prewarm_texts(list(res["questions"]), voice_id=effective_voice)
@@ -683,6 +749,7 @@ class CoachSession:
         with self._lock:
             role_ctx = self.session_context
             resume_ctx = self.resume_text
+            terms_ctx = self.key_terms
             video_ms = int((time.time() - self.t0) * 1000) if self.active else 0
             seg_name = str(
                 segment or (f"Follow-up {int(turn_index) + 1}" if is_followup else f"Question {int(turn_index) + 1}")
@@ -698,10 +765,13 @@ class CoachSession:
                 "audio_start_ms": audio_ms,
                 "video_start_ms": max(0, video_ms),
             }
+            self._live_turn_audio_start_ms = audio_ms
+        self.audio.begin_turn_capture(audio_ms)
         self.audio.update_stt_context(
             role=role_ctx,
             resume_text=resume_ctx,
             question=str(question or ""),
+            key_terms=terms_ctx,
         )
         return {"ok": True, "audio_start_ms": audio_ms, "segment": seg_name}
 
@@ -732,8 +802,13 @@ class CoachSession:
         video_start: int,
         video_end: int,
         role: str,
+        clean_words: list[Any] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-        audio_slice = self.audio.get_turn_slice(audio_start, end_ms=audio_end)
+        audio_slice = self.audio.get_turn_slice(
+            audio_start,
+            end_ms=audio_end,
+            clean_words=clean_words,
+        )
         eye_pct = self._video_turn_slice(video_start, video_end)
         delivery = {
             "wpm": audio_slice["wpm"],
@@ -792,7 +867,21 @@ class CoachSession:
             self.active_turn = None
 
         running = bool(self.audio_active or self.audio.is_running)
-        audio_end = self.audio.wait_for_stt_flush(6.5) if running else None
+        audio_end = None
+        clean_words: list[Any] | None = None
+        if running:
+            if self.audio._mode == "browser":
+                audio_end = self.audio.drain_browser_audio(0.4)
+                clean_words, _, clean_end = self.audio.transcribe_turn_buffer()
+                if clean_words is not None:
+                    audio_end = max(audio_end, clean_end)
+                    pipeline = self.audio._pipeline
+                    if pipeline is not None and hasattr(pipeline.stt, "replace_turn_words"):
+                        pipeline.stt.replace_turn_words(audio_start, audio_end, clean_words)
+                else:
+                    audio_end = self.audio.wait_for_stt_flush(4.5)
+            else:
+                audio_end = self.audio.wait_for_stt_flush(6.5)
 
         audio_slice, delivery, fb = self._evaluate_and_record_turn(
             q_text=q_text,
@@ -803,12 +892,16 @@ class CoachSession:
             video_start=video_start,
             video_end=video_end,
             role=role,
+            clean_words=clean_words,
         )
         with self._lock:
             voice_on = self.interviewer_voice
             vid = self.voice_id
         if voice_on and fb.get("spoken_response"):
-            self.tts_engine.prewarm_texts([str(fb["spoken_response"])], voice_id=vid)
+            self.tts_engine.prewarm_texts(
+                split_tts_sentences(str(fb["spoken_response"])),
+                voice_id=vid,
+            )
         return {
             "ok": True,
             "answer_text": audio_slice["answer_text"],
@@ -1114,7 +1207,12 @@ def create_app(
         eng = get_tts_engine()
         if voice != "device":
             eng.prewarm_cues(voice)
-        wav_bytes = eng.synthesize_wav(text=text, voice_id=voice, speed=speed)
+        wav_bytes = await asyncio.to_thread(
+            eng.synthesize_wav,
+            text=text,
+            voice_id=voice,
+            speed=speed,
+        )
         if wav_bytes:
             return Response(
                 content=wav_bytes,
@@ -1147,6 +1245,7 @@ def create_app(
             video_enabled=body.get("video_enabled", True),
             context=body.get("context", ""),
             resume_text=body.get("resume_text", ""),
+            key_terms=body.get("key_terms", ""),
             interviewer_voice=body.get("interviewer_voice", True),
             spoken_delivery_cues=body.get("spoken_delivery_cues", True),
             cue_timing=body.get("cue_timing", "natural"),
@@ -1169,11 +1268,15 @@ def create_app(
     @app.post("/interview/plan")
     async def interview_plan(request: Request) -> Response:
         body = await _read_json_body(request)
+        raw_avoid = body.get("avoid_questions")
+        avoid = [str(x) for x in raw_avoid] if isinstance(raw_avoid, list) else None
         res = _session_for(request).plan_interview(
             role=body.get("role", ""),
             resume_text=body.get("resume_text", ""),
             count=body.get("count", 3),
             voice_id=body.get("voice_id", DEFAULT_VOICE_ID),
+            focus=body.get("focus", "mixed"),
+            avoid_questions=avoid,
         )
         return _json_response(res)
 

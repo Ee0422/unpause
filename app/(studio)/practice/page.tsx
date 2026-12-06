@@ -4,14 +4,19 @@ import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import VideoCoachCamera, { type PracticePhase } from "@/components/video-coach-camera";
 import DebriefView, { FeedbackIssues } from "@/components/debrief-view";
+import DeliveryDetailsDrawer from "@/components/delivery-details-drawer";
 import {
   MAX_SAVED_DEBRIEFS,
   ROOM_PHASE_EVENT,
   fmtDateLabel,
   loadHistory,
   persistHistory,
+  type AudioDeliveryDetails,
   type FeedbackIssue,
+  type LiveCameraStats,
+  type LiveMetricsSnapshot,
   type SavedDebrief,
+  type SessionScore,
   type SessionSummary,
 } from "@/lib/debriefs";
 import {
@@ -19,10 +24,20 @@ import {
   DEFAULT_VOICE_ID,
   UnifiedSpeechPlayer,
   VOICE_PRESETS,
+  type SpeechProgress,
   type VoicePreset,
 } from "@/lib/browser-audio";
+import {
+  consumeRetryQueue,
+  getRecentAskedQuestions,
+  isQuestionBookmarked,
+  recordAskedQuestions,
+  toggleQuestionBookmark,
+} from "@/lib/questions";
 
 type InterviewMode = "adaptive" | "free";
+type InterviewFocus = "mixed" | "technical" | "behavioral";
+type WhisperModelChoice = "base.en" | "small.en" | "tiny.en";
 type TurnStage = "asking" | "answering" | "evaluating" | "feedback";
 type CueTiming = "natural" | "immediate";
 
@@ -53,16 +68,14 @@ interface AudioStateResponse {
     rms_dbfs: number;
     gated_tts: boolean;
   };
-  metrics: {
-    has_sufficient_speech: boolean;
-    pace: { wpm: number; passed: boolean; score_0_100: number };
-    fluency: { fillers_per_min: number; longest_pause_ms: number; passed: boolean; score_0_100: number };
-    steadiness: { rms_drop_db: number; pitch_std_semitones: number; passed: boolean; score_0_100: number };
-    clarity: { passed: boolean; score_0_100: number };
-  } | null;
+  metrics: LiveMetricsSnapshot | null;
+  session_score?: SessionScore | null;
+  details?: AudioDeliveryDetails | null;
+  camera?: LiveCameraStats | null;
   transcript: {
     text: string;
     recent_words: TranscriptWord[];
+    turn_words?: TranscriptWord[];
     word_count: number;
   };
   latest_alert: {
@@ -94,6 +107,7 @@ interface TurnDelivery {
 const SESSION_STORAGE_KEY = "unpause_session_id";
 const VOICE_STORAGE_KEY = "unpause_voice_id";
 const CUE_TIMING_STORAGE_KEY = "unpause_cue_timing";
+const WHISPER_STORAGE_KEY = "unpause_whisper_model";
 
 const ROOM_STEPS: { phase: PracticePhase; label: string }[] = [
   { phase: "setup", label: "Set up" },
@@ -113,13 +127,86 @@ function fmt(s: number) {
   return `${m}:${r.toString().padStart(2, "0")}`;
 }
 
+function estimateSyllables(word: string): number {
+  const clean = word.toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (!clean) return 1;
+  if (/^\d+$/.test(clean)) return Math.max(1, clean.length);
+  const trimmedSilent = clean.replace(/(?:[^laeiouy]es|ed|[^laeiouy]e)$/, "");
+  const groups = trimmedSilent.match(/[aeiouy]{1,2}/g);
+  return Math.max(1, groups ? groups.length : Math.ceil(clean.length / 3));
+}
+
+function spokenWordCursor(
+  text: string,
+  state: SpeechProgress | null
+): { phase: "loading" | "speaking" | "done"; activeWordIdx: number } {
+  const trimmed = text.replace(/\s+/g, " ").trim();
+  if (!trimmed || !state || state.text.replace(/\s+/g, " ").trim() !== trimmed) {
+    return { phase: "done", activeWordIdx: -1 };
+  }
+  if (state.phase === "loading") {
+    return { phase: "loading", activeWordIdx: -1 };
+  }
+  if (state.phase === "done" || !state.speaking) {
+    return { phase: "done", activeWordIdx: -1 };
+  }
+
+  const rawWords = trimmed.split(" ");
+  if (rawWords.length === 0) return { phase: "done", activeWordIdx: -1 };
+
+  const wordSpans: Array<{ word: string; start: number; end: number; idx: number }> = [];
+  let pos = 0;
+  for (let i = 0; i < rawWords.length; i++) {
+    const w = rawWords[i];
+    wordSpans.push({ word: w, start: pos, end: pos + w.length, idx: i });
+    pos += w.length + 1;
+  }
+
+  if (state.charIndex !== null) {
+    for (const span of wordSpans) {
+      if (state.charIndex <= span.end) {
+        return { phase: "speaking", activeWordIdx: span.idx };
+      }
+    }
+    return { phase: "speaking", activeWordIdx: wordSpans.length - 1 };
+  }
+
+  const segWords = wordSpans.filter(
+    (w) => w.end > state.segmentStart && w.start < state.segmentEnd
+  );
+  const activePool = segWords.length > 0 ? segWords : wordSpans;
+  const weights = activePool.map((span) => {
+    const syl = estimateSyllables(span.word);
+    const pause = /[.!?]["'”’)]*$/.test(span.word)
+      ? 2.4
+      : /[,;:—–-]["'”’)]*$/.test(span.word)
+        ? 1.1
+        : 0;
+    return syl + pause + 0.35;
+  });
+  const total = weights.reduce((acc, v) => acc + v, 0);
+  const target = Math.max(0, Math.min(1, state.segmentProgress)) * total;
+  let cum = 0;
+  for (let i = 0; i < weights.length; i++) {
+    cum += weights[i];
+    if (target <= cum) {
+      return { phase: "speaking", activeWordIdx: activePool[i].idx };
+    }
+  }
+  return { phase: "speaking", activeWordIdx: activePool[activePool.length - 1].idx };
+}
+
 export default function PracticeRoom() {
   const [sessionId, setSessionId] = useState("local");
   const [phase, setPhase] = useState<PracticePhase>("setup");
   const [mode, setMode] = useState<InterviewMode>("adaptive");
+  const [focus, setFocus] = useState<InterviewFocus>("mixed");
   const [role, setRole] = useState("");
+  const [retryQuestions, setRetryQuestions] = useState<string[] | null>(null);
+  const [bookmarkedActive, setBookmarkedActive] = useState(false);
   const [resumeOpen, setResumeOpen] = useState(false);
   const [resumeText, setResumeText] = useState("");
+  const [keyTerms, setKeyTerms] = useState("");
   const [resumeName, setResumeName] = useState<string | null>(null);
   const [parsingResume, setParsingResume] = useState(false);
 
@@ -128,6 +215,7 @@ export default function PracticeRoom() {
   const [selectedDevice, setSelectedDevice] = useState("");
   const [voicePresets, setVoicePresets] = useState<VoicePreset[]>(VOICE_PRESETS);
   const [voiceId, setVoiceId] = useState(DEFAULT_VOICE_ID);
+  const [whisperModel, setWhisperModel] = useState<WhisperModelChoice>("base.en");
   const [interviewerVoice, setInterviewerVoice] = useState(true);
   const [spokenDeliveryCues, setSpokenDeliveryCues] = useState(true);
   const [cueTiming, setCueTiming] = useState<CueTiming>("natural");
@@ -153,8 +241,11 @@ export default function PracticeRoom() {
   const [summary, setSummary] = useState<SessionSummary | null>(null);
   const [savedDebriefs, setSavedDebriefs] = useState<SavedDebrief[]>([]);
   const [activeSavedId, setActiveSavedId] = useState<string | null>(null);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [speechCaption, setSpeechCaption] = useState<SpeechProgress | null>(null);
 
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const liveNotesBodyRef = useRef<HTMLDivElement | null>(null);
   const phaseRef = useRef<PracticePhase>("setup");
   const sessionIdRef = useRef(sessionId);
   const voiceIdRef = useRef(voiceId);
@@ -256,16 +347,34 @@ export default function PracticeRoom() {
       if (savedTiming === "natural" || savedTiming === "immediate") {
         setCueTiming(savedTiming);
       }
+      const savedWhisper = window.localStorage.getItem(WHISPER_STORAGE_KEY);
+      if (savedWhisper === "base.en" || savedWhisper === "small.en" || savedWhisper === "tiny.en") {
+        setWhisperModel(savedWhisper);
+      }
     } catch {}
 
     setSavedDebriefs(loadHistory());
 
+    const queued = consumeRetryQueue();
+    if (queued && queued.questions.length > 0) {
+      setRetryQuestions(queued.questions);
+      setMode("adaptive");
+      if (queued.role?.trim()) {
+        setRole((prev) => (prev.trim() ? prev : queued.role!.trim()));
+      }
+    }
+
     const mic = new BrowserMicStreamer();
     micRef.current = mic;
-    const player = new UnifiedSpeechPlayer((playing) => {
-      setInterviewerSpeaking(playing);
-      mic.setTtsPlaying(playing);
-    });
+    const player = new UnifiedSpeechPlayer(
+      (playing) => {
+        setInterviewerSpeaking(playing);
+        mic.setTtsPlaying(playing);
+      },
+      (progress) => {
+        setSpeechCaption(progress);
+      }
+    );
     playerRef.current = player;
 
     refreshBrowserMics();
@@ -358,11 +467,22 @@ export default function PracticeRoom() {
     } catch {}
   };
 
+  const handleWhisperModelChange = (nextModel: WhisperModelChoice) => {
+    setWhisperModel(nextModel);
+    try {
+      window.localStorage.setItem(WHISPER_STORAGE_KEY, nextModel);
+    } catch {}
+  };
+
   const speakPrompt = useCallback(
-    (text: string, opts?: { force?: boolean; interrupt?: boolean }) => {
+    (
+      text: string,
+      opts?: { force?: boolean; interrupt?: boolean; pipelineSentences?: boolean }
+    ) => {
       if ((!interviewerVoice && !opts?.force) || !text.trim()) return;
       playerRef.current?.speak(text, voiceIdRef.current, sessionIdRef.current, {
         interrupt: opts?.interrupt ?? true,
+        pipelineSentences: opts?.pipelineSentences,
       });
     },
     [interviewerVoice]
@@ -405,6 +525,18 @@ export default function PracticeRoom() {
       setIsFollowup(followupFlag);
       setTurnFeedback(null);
       setTurnDelivery(null);
+      setSpeechCaption(null);
+      setAudioState((prev) =>
+        prev
+          ? {
+              ...prev,
+              transcript: {
+                ...prev.transcript,
+                turn_words: [],
+              },
+            }
+          : prev
+      );
       stopTimer();
       setSeconds(0);
       micRef.current?.setListening(false);
@@ -451,6 +583,8 @@ export default function PracticeRoom() {
     setStarting(true);
     setSummary(null);
     setAudioState(null);
+    setDetailsOpen(false);
+    setSpeechCaption(null);
     lastSpokenCueIdRef.current = 0;
     playerRef.current?.stop();
     playerRef.current?.unlock();
@@ -475,7 +609,10 @@ export default function PracticeRoom() {
       }
 
       let plannedQuestions = fallbackQuestions;
-      if (mode === "adaptive") {
+      if (retryQuestions && retryQuestions.length > 0) {
+        plannedQuestions = retryQuestions;
+        recordAskedQuestions(plannedQuestions, role);
+      } else if (mode === "adaptive") {
         const planRes = await fetch("/api/video-coach/interview-plan", {
           method: "POST",
           headers: {
@@ -487,6 +624,8 @@ export default function PracticeRoom() {
             resume_text: resumeText,
             count: 3,
             voice_id: voiceIdRef.current,
+            focus,
+            avoid_questions: getRecentAskedQuestions(),
           }),
         });
         const planData = await planRes.json();
@@ -499,6 +638,7 @@ export default function PracticeRoom() {
         if (planData?.ok && Array.isArray(planData.questions) && planData.questions.length > 0) {
           plannedQuestions = planData.questions;
         }
+        recordAskedQuestions(plannedQuestions, role);
       }
 
       const startRes = await fetch("/api/video-coach/session-start", {
@@ -511,6 +651,7 @@ export default function PracticeRoom() {
           audio_enabled: true,
           audio_mode: "browser",
           tts: voiceIdRef.current,
+          whisper_model: whisperModel,
           interviewer_voice: interviewerVoice,
           spoken_delivery_cues: spokenDeliveryCues,
           cue_timing: cueTiming,
@@ -518,6 +659,7 @@ export default function PracticeRoom() {
           segment: mode === "free" ? "Free practice" : "Question 1",
           context: role,
           resume_text: resumeText,
+          key_terms: keyTerms,
           auto_calibrate_frames: 12,
           observing: true,
         }),
@@ -582,7 +724,7 @@ export default function PracticeRoom() {
         setTurnDelivery(data.delivery || null);
         setTurnStage("feedback");
         if (interviewerVoice && data.feedback.spoken_response) {
-          speakPrompt(data.feedback.spoken_response);
+          speakPrompt(data.feedback.spoken_response, { pipelineSentences: true });
         }
         return;
       }
@@ -662,8 +804,15 @@ export default function PracticeRoom() {
     setSummary(null);
     setActiveSavedId(null);
     setStartError(null);
+    setDetailsOpen(false);
+    setSpeechCaption(null);
+    setRetryQuestions(null);
     setPhase("setup");
   };
+
+  useEffect(() => {
+    setBookmarkedActive(isQuestionBookmarked(activeQuestion));
+  }, [activeQuestion, phase]);
 
   const segmentLabel =
     phase === "live"
@@ -675,9 +824,16 @@ export default function PracticeRoom() {
       : "Practice";
 
   const hasMoreQuestions = mode === "adaptive" && qIndex < questions.length - 1;
-  const words = audioState?.transcript?.recent_words ?? [];
+  const words =
+    phase === "live"
+      ? (audioState?.transcript?.turn_words ?? audioState?.transcript?.recent_words ?? [])
+      : [];
   const mic = audioState?.mic;
   const metrics = audioState?.metrics;
+  const liveWpm =
+    metrics?.has_sufficient_speech && (metrics.pace?.wpm ?? 0) > 0
+      ? Math.round(metrics.pace!.wpm)
+      : null;
   const whisperCue = audioState?.latest_alert;
   const ttsActive = interviewerSpeaking || Boolean(mic?.gated_tts);
   const voiceLabel = voicePresets.find((v) => v.id === voiceId)?.label ?? "";
@@ -685,6 +841,15 @@ export default function PracticeRoom() {
     voiceId === "device" || !voiceLabel ? "Your interviewer" : voiceLabel.split("·")[0].trim();
 
   const activeSavedEntry = savedDebriefs.find((d) => d.id === activeSavedId);
+
+  useEffect(() => {
+    const el = liveNotesBodyRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom < 64) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [words.length, activeQuestion, phase]);
 
   return (
     <div className="room room-v2">
@@ -709,12 +874,13 @@ export default function PracticeRoom() {
             <span className="room-script-dot" />
             <span className="room-script-dot" />
             <span className="room-script-title">Live notes</span>
+            {phase === "live" && <span className="room-script-meta">{segmentLabel}</span>}
           </div>
-          <div className="room-script-body">
+          <div className="room-script-body" ref={liveNotesBodyRef}>
             {words.length === 0 ? (
               <p className="rs-line">
                 {phase === "live"
-                  ? "Listening — your spoken words appear here as you answer."
+                  ? "Listening — your spoken words for this question appear here."
                   : "Your spoken words appear here live so you can see what you actually said."}
               </p>
             ) : (
@@ -769,6 +935,54 @@ export default function PracticeRoom() {
               <li>After the last question, read your full debrief.</li>
             </ol>
 
+            {retryQuestions && retryQuestions.length > 0 ? (
+              <div className="st-retry-banner">
+                <div className="st-retry-head">
+                  <span>
+                    {retryQuestions.length === 1
+                      ? "1-question retry drill"
+                      : `Custom retry set · ${retryQuestions.length} questions`}
+                  </span>
+                  <button
+                    type="button"
+                    className="st-text-btn"
+                    onClick={() => setRetryQuestions(null)}
+                  >
+                    Clear
+                  </button>
+                </div>
+                <ol className="st-retry-list">
+                  {retryQuestions.map((q, idx) => (
+                    <li key={idx}>{q}</li>
+                  ))}
+                </ol>
+              </div>
+            ) : (
+              mode === "adaptive" && (
+                <div className="field st-focus-field">
+                  <label>Interview focus</label>
+                  <div className="ac-toggle-row st-focus-row">
+                    {(
+                      [
+                        { id: "mixed", label: "Mixed" },
+                        { id: "technical", label: "Technical" },
+                        { id: "behavioral", label: "Behavioral" },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className={`vc-mode-pill${focus === opt.id ? " active" : ""}`}
+                        onClick={() => setFocus(opt.id)}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )
+            )}
+
             <div className="field" style={{ maxWidth: 460 }}>
               <label htmlFor="role-input">What are you interviewing for?</label>
               <input
@@ -813,6 +1027,16 @@ export default function PracticeRoom() {
                     value={resumeText}
                     onChange={(e) => setResumeText(e.target.value)}
                   />
+                  <div className="field" style={{ marginTop: 10 }}>
+                    <label htmlFor="key-terms-input">Key technical terms (optional)</label>
+                    <input
+                      id="key-terms-input"
+                      type="text"
+                      placeholder="e.g. H-bridge, STM32, Kubernetes, PyTorch"
+                      value={keyTerms}
+                      onChange={(e) => setKeyTerms(e.target.value)}
+                    />
+                  </div>
                 </div>
               )}
             </div>
@@ -839,7 +1063,9 @@ export default function PracticeRoom() {
                   ? "Preparing your first question…"
                   : bridgeStatus === "offline"
                     ? "Waiting for connection…"
-                    : "Begin interview"}
+                    : retryQuestions && retryQuestions.length > 0
+                      ? "Begin retry"
+                      : "Begin interview"}
               </button>
               <button
                 type="button"
@@ -903,6 +1129,20 @@ export default function PracticeRoom() {
                       </button>
                     </div>
                   </div>
+                </div>
+
+                <div className="field" style={{ marginTop: 14 }}>
+                  <label htmlFor="whisper-select">Speech recognition</label>
+                  <select
+                    id="whisper-select"
+                    className="ac-select"
+                    value={whisperModel}
+                    onChange={(e) => handleWhisperModelChange(e.target.value as WhisperModelChoice)}
+                  >
+                    <option value="base.en">Balanced (base.en · default)</option>
+                    <option value="small.en">High accuracy (small.en · slower first load)</option>
+                    <option value="tiny.en">Fast (tiny.en · lightest)</option>
+                  </select>
                 </div>
 
                 <div className="field" style={{ marginTop: 14 }}>
@@ -1024,6 +1264,18 @@ export default function PracticeRoom() {
                 >
                   {finishing ? "Wrapping up…" : "End & debrief"}
                 </button>
+                <button
+                  type="button"
+                  className="dd-trigger"
+                  onClick={() => setDetailsOpen(true)}
+                  aria-label="Open delivery details"
+                >
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden="true">
+                    <path d="M2 12V8M6 12V4M10 12V6M14 12V2" />
+                  </svg>
+                  <span>Details</span>
+                  {liveWpm !== null && <span className="dd-trigger-stat">{liveWpm}</span>}
+                </button>
               </div>
             </div>
 
@@ -1073,9 +1325,7 @@ export default function PracticeRoom() {
                 {whisperCue && (
                   <div className="st-whisper-pill">
                     <span>{whisperCue.cue_text}</span>
-                    {metrics?.has_sufficient_speech && metrics.pace.wpm > 0 && (
-                      <small>{Math.round(metrics.pace.wpm)} wpm</small>
-                    )}
+                    {liveWpm !== null && <small>{liveWpm} wpm</small>}
                   </div>
                 )}
 
@@ -1115,6 +1365,50 @@ export default function PracticeRoom() {
                     </span>
                   )}
                 </div>
+
+                {turnFeedback.spoken_response && (() => {
+                  const captionText = turnFeedback.spoken_response.replace(/\s+/g, " ").trim();
+                  const captionWords = captionText ? captionText.split(" ") : [];
+                  const cursor = spokenWordCursor(captionText, speechCaption);
+                  const isCaptionLoading = cursor.phase === "loading";
+                  const isCaptionSpeaking = cursor.phase === "speaking" && cursor.activeWordIdx >= 0;
+                  const statusLabel = isCaptionLoading
+                    ? "Loading voice…"
+                    : isCaptionSpeaking
+                      ? "Speaking"
+                      : "Summary";
+                  return (
+                    <div
+                      className={`st-caption-bar${isCaptionSpeaking ? " speaking" : isCaptionLoading ? " loading" : ""}`}
+                      aria-live="polite"
+                    >
+                      <div className="st-caption-head">
+                        <span className="st-caption-dot" aria-hidden="true" />
+                        <span>
+                          {interviewerName} · {statusLabel}
+                        </span>
+                      </div>
+                      <p className="st-caption-text">
+                        {captionWords.map((word, idx) => {
+                          const cls = isCaptionLoading
+                            ? "st-cap-pending"
+                            : !isCaptionSpeaking
+                              ? "st-cap-spoken"
+                              : idx < cursor.activeWordIdx
+                                ? "st-cap-spoken"
+                                : idx === cursor.activeWordIdx
+                                  ? "st-cap-active"
+                                  : "st-cap-pending";
+                          return (
+                            <span key={idx} className={cls}>
+                              {word}{" "}
+                            </span>
+                          );
+                        })}
+                      </p>
+                    </div>
+                  );
+                })()}
 
                 <FeedbackIssues
                   issues={
@@ -1203,10 +1497,27 @@ export default function PracticeRoom() {
                       onClick={() =>
                         interviewerSpeaking
                           ? playerRef.current?.stop()
-                          : speakPrompt(turnFeedback.spoken_response || "", { force: true })
+                          : speakPrompt(turnFeedback.spoken_response || "", {
+                              force: true,
+                              pipelineSentences: true,
+                            })
                       }
                     >
                       {interviewerSpeaking ? "Mute feedback" : "Hear feedback"}
+                    </button>
+                  )}
+
+                  {!isFollowup && activeQuestion.trim() && (
+                    <button
+                      type="button"
+                      className={`qb-star${bookmarkedActive ? " active" : ""}`}
+                      onClick={() => {
+                        toggleQuestionBookmark(activeQuestion, role);
+                        setBookmarkedActive(isQuestionBookmarked(activeQuestion));
+                      }}
+                      aria-pressed={bookmarkedActive}
+                    >
+                      {bookmarkedActive ? "★ Saved to retry" : "☆ Save to retry"}
                     </button>
                   )}
                 </div>
@@ -1222,9 +1533,22 @@ export default function PracticeRoom() {
                 Interview debrief
                 {activeSavedEntry ? ` · ${fmtDateLabel(activeSavedEntry.createdAt)}` : ""}
               </span>
-              <Link href="/history" className="st-text-btn">
-                All past debriefs
-              </Link>
+              <div className="st-turn-links">
+                <Link href="/history" className="st-text-btn">
+                  All past debriefs
+                </Link>
+                <button
+                  type="button"
+                  className="dd-trigger"
+                  onClick={() => setDetailsOpen(true)}
+                  aria-label="Open delivery details"
+                >
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden="true">
+                    <path d="M2 12V8M6 12V4M10 12V6M14 12V2" />
+                  </svg>
+                  <span>Details</span>
+                </button>
+              </div>
             </div>
 
             <h1 className="room-h1">
@@ -1245,6 +1569,33 @@ export default function PracticeRoom() {
         )}
         </div>
       </div>
+
+      <DeliveryDetailsDrawer
+        open={detailsOpen && (phase === "live" || phase === "review")}
+        onClose={() => setDetailsOpen(false)}
+        mode={phase === "review" ? "debrief" : "live"}
+        subtitle={
+          phase === "review"
+            ? activeSavedEntry
+              ? `${activeSavedEntry.role} · ${fmtDateLabel(activeSavedEntry.createdAt)}`
+              : role.trim() || "Session debrief"
+            : segmentLabel
+        }
+        details={phase === "review" ? summary?.audio?.details : audioState?.details}
+        sessionScore={phase === "review" ? summary?.audio?.session_score : audioState?.session_score}
+        latestMetrics={phase === "review" ? summary?.audio?.latest_metrics : audioState?.metrics}
+        camera={
+          phase === "review"
+            ? summary?.review
+              ? {
+                  enabled: true,
+                  eye_contact_pct: summary.review.stats.eye_contact_pct,
+                  composed_pct: summary.review.stats.composed_pct,
+                }
+              : null
+            : audioState?.camera
+        }
+      />
     </div>
   );
 }

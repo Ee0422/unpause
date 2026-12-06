@@ -4,7 +4,9 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useState, type MouseEvent, type ReactNode } from "react";
 import { Wordmark } from "@/components/chrome";
+import MetricsGuideModal from "@/components/metrics-guide-modal";
 import { ROOM_PHASE_EVENT } from "@/lib/debriefs";
+import { OPEN_METRICS_GUIDE_EVENT } from "@/lib/metrics-guide";
 
 const icon = (d: ReactNode) => (
   <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -37,6 +39,18 @@ const items: { href: string; label: string; icon: ReactNode }[] = [
     ),
   },
   {
+    href: "/questions",
+    label: "Retry questions",
+    icon: icon(
+      <>
+        <path d="M17 2l4 4-4 4" />
+        <path d="M3 11v-1a4 4 0 0 1 4-4h14" />
+        <path d="M7 22l-4-4 4-4" />
+        <path d="M21 13v1a4 4 0 0 1-4 4H3" />
+      </>
+    ),
+  },
+  {
     href: "/history",
     label: "Past debriefs",
     icon: icon(
@@ -55,6 +69,8 @@ export default function StudioSidebar() {
   const pathname = usePathname();
   const [roomLive, setRoomLive] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
+  const [guideOpen, setGuideOpen] = useState(false);
+  const [guideMetric, setGuideMetric] = useState<string | null>(null);
 
   useEffect(() => {
     try {
@@ -74,8 +90,17 @@ export default function StudioSidebar() {
 
   useEffect(() => {
     const onPhase = (e: Event) => setRoomLive((e as CustomEvent).detail === "live");
+    const onGuide = (e: Event) => {
+      const detail = (e as CustomEvent<{ metricId?: string | null }>).detail;
+      setGuideMetric(detail?.metricId ?? null);
+      setGuideOpen(true);
+    };
     window.addEventListener(ROOM_PHASE_EVENT, onPhase);
-    return () => window.removeEventListener(ROOM_PHASE_EVENT, onPhase);
+    window.addEventListener(OPEN_METRICS_GUIDE_EVENT, onGuide);
+    return () => {
+      window.removeEventListener(ROOM_PHASE_EVENT, onPhase);
+      window.removeEventListener(OPEN_METRICS_GUIDE_EVENT, onGuide);
+    };
   }, []);
 
   // Leaving mid-interview would drop the session without a debrief, so ask first.
@@ -133,8 +158,18 @@ export default function StudioSidebar() {
         })}
       </nav>
 
-      {!collapsed && (
+      {!collapsed ? (
         <div className="studio-sidebar-foot">
+          <button
+            type="button"
+            className="studio-foot-btn"
+            onClick={() => {
+              setGuideMetric(null);
+              setGuideOpen(true);
+            }}
+          >
+            Metrics guide
+          </button>
           <Link href="/how-it-works" className="studio-foot-link" onClick={guard("/how-it-works")}>
             How it works
           </Link>
@@ -142,7 +177,34 @@ export default function StudioSidebar() {
             ← Back to site
           </Link>
         </div>
+      ) : (
+        <div className="studio-sidebar-foot collapsed">
+          <button
+            type="button"
+            className="studio-collapse"
+            onClick={() => {
+              setGuideMetric(null);
+              setGuideOpen(true);
+            }}
+            aria-label="Metrics guide"
+            title="Metrics guide"
+          >
+            {icon(
+              <>
+                <circle cx="12" cy="12" r="9" />
+                <path d="M9.5 9a2.5 2.5 0 0 1 5 0c0 1.5-2.5 2-2.5 3.5" />
+                <path d="M12 16.5h.01" />
+              </>
+            )}
+          </button>
+        </div>
       )}
+
+      <MetricsGuideModal
+        open={guideOpen}
+        highlightId={guideMetric}
+        onClose={() => setGuideOpen(false)}
+      />
     </aside>
   );
 }

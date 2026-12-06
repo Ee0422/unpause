@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { fmtDateLabel, loadHistory, questionCount, type SavedDebrief } from "@/lib/debriefs";
+import { openMetricsGuide } from "@/lib/metrics-guide";
 
 function mean(values: number[]): number | null {
   if (values.length === 0) return null;
@@ -165,7 +166,13 @@ export default function Dashboard() {
         <section className="dash-card">
           <div className="dash-card-head">
             <h3>Skills</h3>
-            <span className="small-print">Average across sessions</span>
+            <button
+              type="button"
+              className="st-text-btn"
+              onClick={() => openMetricsGuide()}
+            >
+              What these mean
+            </button>
           </div>
           <div className="dash-skills">
             {skillAvgs.map((s) => (
