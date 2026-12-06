@@ -4,18 +4,85 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import DebriefView from "@/components/debrief-view";
 import DeliveryDetailsDrawer from "@/components/delivery-details-drawer";
-import { fmtDateLabel, loadHistory, persistHistory, questionCount, type SavedDebrief } from "@/lib/debriefs";
+import {
+  deleteAllSessionsFromCloud,
+  deleteSessionFromCloud,
+  fmtDateLabel,
+  isAuthConfigured,
+  loadHistory,
+  loadHistoryFromCloud,
+  persistHistory,
+  questionCount,
+  type SavedDebrief,
+} from "@/lib/debriefs";
 
 export default function History() {
   const [items, setItems] = useState<SavedDebrief[] | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [signedIn, setSignedIn] = useState<boolean | null>(null);
 
   useEffect(() => {
-    const list = loadHistory();
-    setItems(list);
-    const wanted = new URLSearchParams(window.location.search).get("id");
-    setSelectedId(list.find((d) => d.id === wanted)?.id ?? list[0]?.id ?? null);
+    if (!isAuthConfigured()) {
+      // Auth layer disabled: fall back to local history so the page still works.
+      setSignedIn(false);
+      const list = loadHistory();
+      setItems(list);
+      const wanted = new URLSearchParams(window.location.search).get("id");
+      setSelectedId(list.find((d) => d.id === wanted)?.id ?? list[0]?.id ?? null);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      const res = await fetch("/api/sessions", { cache: "no-store" });
+      if (res.status === 401) {
+        if (!cancelled) {
+          setSignedIn(false);
+          setItems([]);
+        }
+        return;
+      }
+      const data = await res.json();
+      if (cancelled) return;
+      setSignedIn(true);
+      const sessions = Array.isArray(data?.sessions) ? data.sessions : [];
+      const list: SavedDebrief[] = sessions.map((s: any) => ({
+        id: String(s.id),
+        createdAt: String(s.created_at),
+        role: String(s.role ?? "Practice interview"),
+        summary: {
+          debrief: s.debriefs
+            ? {
+                overall_impression: s.debriefs.overall_impression ?? "",
+                strengths: s.debriefs.strengths ?? [],
+                priorities: s.debriefs.priorities ?? [],
+                per_question: (s.interview_turns ?? []).map((t: any) => ({
+                  question: t.question,
+                  answer_text: t.answer_text ?? "",
+                  followup_question: t.followup_question ?? undefined,
+                  followup_answer: t.followup_answer ?? undefined,
+                  followups: t.followups ?? [],
+                  tags: t.tags ?? [],
+                  delivery: t.delivery ?? undefined,
+                  feedback: t.feedback ?? undefined,
+                })),
+              }
+            : null,
+          audio: {
+            session_score: s.debriefs?.scores ?? null,
+            latest_metrics: s.debriefs?.metrics ?? null,
+            transcript_text: s.debriefs?.transcript_text ?? null,
+          },
+          review: s.debriefs?.video_review ?? null,
+        },
+      }));
+      setItems(list);
+      const wanted = new URLSearchParams(window.location.search).get("id");
+      setSelectedId(list.find((d) => d.id === wanted)?.id ?? list[0]?.id ?? null);
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const select = (id: string) => {
@@ -23,8 +90,12 @@ export default function History() {
     window.history.replaceState(null, "", `/history?id=${encodeURIComponent(id)}`);
   };
 
-  const clearAll = () => {
-    if (!window.confirm("Delete all saved debriefs from this browser?")) return;
+  const clearAll = async () => {
+    if (!window.confirm("Delete every saved debrief? This cannot be undone.")) return;
+    if (signedIn) {
+      const ok = await deleteAllSessionsFromCloud();
+      if (!ok) return;
+    }
     persistHistory([]);
     setItems([]);
     setSelectedId(null);

@@ -147,6 +147,116 @@ export function persistHistory(items: SavedDebrief[]) {
   }
 }
 
+/**
+ * Is the Supabase auth layer configured? When it is, signed-in users get
+ * server-backed history; signed-out users practice without any saving.
+ */
+export function isAuthConfigured(): boolean {
+  return Boolean(
+    process.env.NEXT_PUBLIC_SUPABASE_URL && process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY
+  );
+}
+
+export interface CloudSaveResult {
+  ok: boolean;
+  id?: string;
+  error?: string;
+}
+
+/** POST a finished session to /api/sessions (signed-in users only). */
+export async function saveSessionToCloud(
+  role: string,
+  mode: "adaptive" | "free",
+  voiceId: string,
+  durationMs: number,
+  turns: Array<Record<string, unknown>>,
+  summary: SessionSummary
+): Promise<CloudSaveResult> {
+  try {
+    const res = await fetch("/api/sessions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        role,
+        mode,
+        voice_id: voiceId || undefined,
+        duration_ms: durationMs,
+        turns,
+        summary,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data?.ok) {
+      return { ok: false, error: data?.error ?? "Could not save the session." };
+    }
+    return { ok: true, id: data.id };
+  } catch {
+    return { ok: false, error: "Could not reach the server." };
+  }
+}
+
+/** GET the signed-in user's session history from the database. */
+export async function loadHistoryFromCloud(): Promise<SavedDebrief[]> {
+  try {
+    const res = await fetch("/api/sessions", { cache: "no-store" });
+    if (!res.ok) return [];
+    const data = await res.json();
+    const sessions = Array.isArray(data?.sessions) ? data.sessions : [];
+    return sessions.map((s: any) => ({
+      id: String(s.id),
+      createdAt: String(s.created_at),
+      role: String(s.role ?? "Practice interview"),
+      summary: {
+        debrief: s.debriefs
+          ? {
+              overall_impression: s.debriefs.overall_impression ?? "",
+              strengths: s.debriefs.strengths ?? [],
+              priorities: s.debriefs.priorities ?? [],
+              per_question: (s.interview_turns ?? []).map((t: any) => ({
+                question: t.question,
+                answer_text: t.answer_text ?? "",
+                followup_question: t.followup_question ?? undefined,
+                followup_answer: t.followup_answer ?? undefined,
+                followups: t.followups ?? [],
+                tags: t.tags ?? [],
+                delivery: t.delivery ?? undefined,
+                feedback: t.feedback ?? undefined,
+              })),
+            }
+          : null,
+        audio: {
+          session_score: s.debriefs?.scores ?? null,
+          latest_metrics: s.debriefs?.metrics ?? null,
+          transcript_text: s.debriefs?.transcript_text ?? null,
+        },
+        review: s.debriefs?.video_review ?? null,
+      },
+    }));
+  } catch {
+    return [];
+  }
+}
+
+/** DELETE one session by id (signed-in users only). */
+export async function deleteSessionFromCloud(id: string): Promise<boolean> {
+  try {
+    const res = await fetch(`/api/sessions/${id}`, { method: "DELETE" });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+/** DELETE every session for the signed-in user. */
+export async function deleteAllSessionsFromCloud(): Promise<boolean> {
+  try {
+    const res = await fetch("/api/sessions", { method: "DELETE" });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 export function fmtDateLabel(iso: string) {
   try {
     return new Date(iso).toLocaleString(undefined, {

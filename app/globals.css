@@ -3604,6 +3604,15 @@ h3.title-in,
   opacity: 0.35;
 }
 
+.save-notice {
+  margin: 0 0 14px;
+  padding: 10px 16px;
+  border-radius: var(--r-small);
+  background: rgba(180, 85, 43, 0.08);
+  border: 1px solid rgba(180, 85, 43, 0.25);
+  color: var(--clay-dark);
+}
+
 .dash-empty {
   font-size: 14px;
   color: var(--muted);

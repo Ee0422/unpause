@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useState } from "react";
-import { fmtDateLabel, loadHistory, questionCount, type SavedDebrief } from "@/lib/debriefs";
+import { fmtDateLabel, isAuthConfigured, loadHistory, loadHistoryFromCloud, questionCount, type SavedDebrief } from "@/lib/debriefs";
 import { openMetricsGuide } from "@/lib/metrics-guide";
 
 function mean(values: number[]): number | null {
@@ -30,7 +30,56 @@ export default function Dashboard() {
   const [hover, setHover] = useState<number | null>(null);
 
   useEffect(() => {
-    setHistory(loadHistory());
+    if (!isAuthConfigured()) {
+      setHistory(loadHistory());
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      const res = await fetch("/api/sessions", { cache: "no-store" });
+      if (res.status === 401) {
+        if (!cancelled) setHistory([]);
+        return;
+      }
+      const data = await res.json();
+      if (cancelled) return;
+      const sessions = Array.isArray(data?.sessions) ? data.sessions : [];
+      setHistory(
+        sessions.map((s: any) => ({
+          id: String(s.id),
+          createdAt: String(s.created_at),
+          role: String(s.role ?? "Practice interview"),
+          summary: {
+            debrief: s.debriefs
+              ? {
+                  overall_impression: s.debriefs.overall_impression ?? "",
+                  strengths: s.debriefs.strengths ?? [],
+                  priorities: s.debriefs.priorities ?? [],
+                  per_question: (s.interview_turns ?? []).map((t: any) => ({
+                    question: t.question,
+                    answer_text: t.answer_text ?? "",
+                    followup_question: t.followup_question ?? undefined,
+                    followup_answer: t.followup_answer ?? undefined,
+                    followups: t.followups ?? [],
+                    tags: t.tags ?? [],
+                    delivery: t.delivery ?? undefined,
+                    feedback: t.feedback ?? undefined,
+                  })),
+                }
+              : null,
+            audio: {
+              session_score: s.debriefs?.scores ?? null,
+              latest_metrics: s.debriefs?.metrics ?? null,
+              transcript_text: s.debriefs?.transcript_text ?? null,
+            },
+            review: s.debriefs?.video_review ?? null,
+          },
+        }))
+      );
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const items = history ?? [];

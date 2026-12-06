@@ -36,10 +36,19 @@ export async function updateSession(request: NextRequest) {
   const { data } = await supabase.auth.getClaims();
   const user = data?.claims;
 
-  const isProtected = PROTECTED_PATHS.some(
+  const isProtectedPage = PROTECTED_PATHS.some(
     (p) => request.nextUrl.pathname === p || request.nextUrl.pathname.startsWith(`${p}/`)
   );
-  if (!user && isProtected) {
+  const isProtectedApi = request.nextUrl.pathname.startsWith("/api/video-coach") ||
+    request.nextUrl.pathname.startsWith("/api/sessions");
+
+  if (!user && isProtectedApi) {
+    return NextResponse.json(
+      { error: "Sign in to use the coaching API." },
+      { status: 401 }
+    );
+  }
+  if (!user && isProtectedPage) {
     const url = request.nextUrl.clone();
     url.pathname = "/login";
     url.searchParams.set("redirectTo", request.nextUrl.pathname);

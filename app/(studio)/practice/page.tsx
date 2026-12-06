@@ -10,8 +10,9 @@ import {
   ROOM_EXIT_REQUEST_EVENT,
   ROOM_PHASE_EVENT,
   fmtDateLabel,
+  isAuthConfigured,
   loadHistory,
-  persistHistory,
+  saveSessionToCloud,
   type AudioDeliveryDetails,
   type FeedbackIssue,
   type LiveCameraStats,
@@ -284,7 +285,12 @@ export default function PracticeRoom() {
   const [activeQuestion, setActiveQuestion] = useState(fallbackQuestions[0]);
   const [turnStage, setTurnStage] = useState<TurnStage>("answering");
   const [turnFeedback, setTurnFeedback] = useState<TurnFeedback | null>(null);
+  const [saveNotice, setSaveNotice] = useState<string | null>(null);
+  // Completed turns of the current session, posted to /api/sessions on finish.
+  const completedTurnsRef = useRef<Array<Record<string, unknown>>>([]);
+  const sessionStartRef = useRef<number>(0);
   const [turnDelivery, setTurnDelivery] = useState<TurnDelivery | null>(null);
+  const turnDeliveryRef = useRef<TurnDelivery | null>(null);
 
   const [seconds, setSeconds] = useState(0);
   const [micLevel, setMicLevel] = useState(0);
@@ -832,6 +838,8 @@ export default function PracticeRoom() {
       setQuestions(plannedQuestions);
       setQIndex(0);
       setFollowupIndex(0);
+      completedTurnsRef.current = [];
+      sessionStartRef.current = Date.now();
       phaseRef.current = "live";
       setPhase("live");
       setPrepStep(null);
@@ -872,7 +880,25 @@ export default function PracticeRoom() {
       if (data?.ok && data.feedback) {
         setTurnFeedback(data.feedback);
         setTurnDelivery(data.delivery || null);
+        turnDeliveryRef.current = data.delivery || null;
         setTurnStage("feedback");
+        completedTurnsRef.current = [
+          ...completedTurnsRef.current,
+          {
+            question: activeQuestion,
+            // The bridge's turn-finish response carries the final, cleaned
+            // transcript for this exact turn — use it over the polled state.
+            answer_text: (data.answer_text || "").trim(),
+            followup_question: data.followup_question || null,
+            delivery: turnDeliveryRef.current ?? null,
+            feedback: {
+              headline: data.feedback.headline,
+              what_worked: data.feedback.what_worked,
+              to_sharpen: data.feedback.to_sharpen,
+              issues: data.feedback.issues ?? [],
+            },
+          },
+        ];
         const followupQ = data.feedback.followup_question;
         if (interviewerVoice && data.feedback.spoken_response) {
           void speakPrompt(data.feedback.spoken_response).then(() => {
@@ -929,18 +955,32 @@ export default function PracticeRoom() {
           };
           setSummary(nextSummary);
 
-          const entry: SavedDebrief = {
-            id: `${Date.now()}`,
-            createdAt: new Date().toISOString(),
-            role: role.trim() || (mode === "free" ? "Free practice" : "Practice interview"),
-            summary: nextSummary,
-          };
-          setSavedDebriefs((prev) => {
-            const updated = [entry, ...prev].slice(0, MAX_SAVED_DEBRIEFS);
-            persistHistory(updated);
-            return updated;
-          });
-          setActiveSavedId(entry.id);
+          if (isAuthConfigured()) {
+            // Signed in (or config present): persist to the database.
+            const saveRes = await saveSessionToCloud(
+              role.trim() || (mode === "free" ? "Free practice" : "Practice interview"),
+              mode,
+              voiceIdRef.current,
+              Date.now() - sessionStartRef.current,
+              completedTurnsRef.current,
+              nextSummary
+            );
+            if (saveRes.ok && saveRes.id) {
+              const entry: SavedDebrief = {
+                id: saveRes.id,
+                createdAt: new Date().toISOString(),
+                role: role.trim() || (mode === "free" ? "Free practice" : "Practice interview"),
+                summary: nextSummary,
+              };
+              setSavedDebriefs((prev) => [entry, ...prev]);
+              setActiveSavedId(entry.id);
+            } else if (mountedRef.current) {
+              setSaveNotice(saveRes.error ?? "Could not save this session.");
+            }
+          } else {
+            // Signed out: nothing is saved. Show a one-time notice.
+            setSaveNotice("Signed out — this session wasn't saved. Sign in to keep your debriefs.");
+          }
         }
         if (stayOnReview && mountedRef.current) {
           setWrapStep("ready");
@@ -1956,6 +1996,11 @@ export default function PracticeRoom() {
 
         {phase === "review" && (
           <div className="room-stage room-stage-plain">
+            {saveNotice && (
+              <p className="small-print save-notice" role="status">
+                {saveNotice}
+              </p>
+            )}
             <div className="st-turn-bar">
               <span className="room-clock">
                 Interview debrief

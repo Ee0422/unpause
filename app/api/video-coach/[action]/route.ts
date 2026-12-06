@@ -1,4 +1,5 @@
 import type { NextRequest } from "next/server";
+import { createClient } from "@/lib/supabase/server";
 
 export const maxDuration = 60;
 
@@ -43,6 +44,17 @@ function offlineResponse() {
 
 async function forward(method: "GET" | "POST", targetPath: string, req?: NextRequest) {
   try {
+    // Attribute usage to the signed-in user when a session exists.
+    try {
+      const supabase = await createClient();
+      const { data } = await supabase.auth.getUser();
+      if (data.user?.id) {
+        req?.headers.set("X-User-Id", data.user.id);
+      }
+    } catch {
+      // Anonymous callers proceed without identity.
+    }
+
     const headers: Record<string, string> = {};
     if (BRIDGE_TOKEN) {
       headers["X-Internal-Token"] = BRIDGE_TOKEN;
@@ -54,6 +66,10 @@ async function forward(method: "GET" | "POST", targetPath: string, req?: NextReq
     const sessionId = req?.headers.get("x-session-id");
     if (sessionId) {
       headers["X-Session-Id"] = sessionId;
+    }
+    const userId = req?.headers.get("x-user-id");
+    if (userId) {
+      headers["X-User-Id"] = userId;
     }
     const ttsPlaying = req?.headers.get("x-tts-playing");
     if (ttsPlaying) {

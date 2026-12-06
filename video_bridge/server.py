@@ -1527,8 +1527,23 @@ def create_app(
         else:
             client_ip = "unknown"
 
+        # Attribute usage to the signed-in user when the Next.js proxy forwards identity.
+        user_id = (request.headers.get("x-user-id") or "").strip() or None
+
         path = request.url.path
-        if path in ("/interview/plan", "/interview/turn-finish", "/interview/parse-resume"):
+        if path in ("/frame", "/audio/chunk"):
+            # Highest-frequency endpoints: default 600/min per client (~10/s).
+            limit = _env_int("UNPAUSE_MAX_STREAM_REQ_PER_MIN", 600)
+            if not rate_limiter.allow(f"stream:{client_ip}", limit, 60.0):
+                return Response(
+                    content=json.dumps(
+                        {"ok": False, "error": "Rate limit exceeded. Please wait a moment and try again."}
+                    ).encode("utf-8"),
+                    status_code=429,
+                    media_type="application/json",
+                    headers={"Retry-After": "10"},
+                )
+        elif path in ("/interview/plan", "/interview/turn-finish", "/interview/parse-resume"):
             limit = _env_int("UNPAUSE_MAX_LLM_REQ_PER_MIN", 40)
             if not rate_limiter.allow(f"llm:{client_ip}", limit, 60.0):
                 return Response(
@@ -1632,6 +1647,9 @@ def create_app(
     @app.post("/session/start")
     async def session_start(request: Request) -> Response:
         body = await _read_json_body(request)
+        user_id = (request.headers.get("x-user-id") or "").strip()
+        if user_id:
+            logging.info("session started for user %s", user_id)
         res = _session_for(request).start_session(
             voice_enabled=body.get("voice", False),
             segment=body.get("segment", "Free practice"),
