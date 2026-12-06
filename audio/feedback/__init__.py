@@ -2,11 +2,18 @@
 
 from audio.feedback.echo_gate import HalfDuplexEchoGate
 from audio.feedback.policy import CoachingPolicy
-from audio.feedback.tts import MockTTSBackend, PiperTTSBackend, TTSBackend, WindowsSapiTTSBackend
+from audio.feedback.tts import (
+    KokoroTTSBackend,
+    MockTTSBackend,
+    PiperTTSBackend,
+    TTSBackend,
+    WindowsSapiTTSBackend,
+)
 
 __all__ = [
     "CoachingPolicy",
     "HalfDuplexEchoGate",
+    "KokoroTTSBackend",
     "MockTTSBackend",
     "PiperTTSBackend",
     "TTSBackend",

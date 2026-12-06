@@ -1,0 +1,12 @@
+.git/
+.next/
+.venv/
+node_modules/
+outputs/
+sample/
+__pycache__/
+*.pyc
+.env
+.env.*
+video_bridge/.env
+video_bridge/.cache/

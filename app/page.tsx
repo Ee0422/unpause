@@ -246,7 +246,7 @@ export default function Home() {
             you stumbled and how to fix it, on the spot.
           </p>
           <div className="hero-buttons">
-            <Link href="/signup" className="btn btn-solid">
+            <Link href="/dashboard" className="btn btn-solid">
               Start practising — free
             </Link>
             <Link href="/how-it-works" className="btn btn-ghost">
@@ -395,7 +395,7 @@ export default function Home() {
             ))}
           </div>
           <div className="button-row">
-            <Link href="/signup" className="btn btn-solid">
+            <Link href="/dashboard" className="btn btn-solid">
               Start practising — free
             </Link>
             <Link href="/how-it-works" className="btn btn-ghost">

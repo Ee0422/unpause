@@ -4,6 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useRef } from "react";
 import { useScrollChrome, useMobileCta } from "@/lib/reveal";
+import { isStudioPath } from "@/lib/studio";
 
 const navLinks = [
   { href: "/how-it-works", label: "How it works" },
@@ -29,27 +30,8 @@ export function SiteHeader() {
   const hidden = useScrollChrome(progressRef);
   const showMobileCta = useMobileCta();
   const pathname = usePathname();
-  const isRoom = pathname === "/practice";
-
-  if (isRoom) {
-    return (
-      <header className="site-header" style={{ transform: "none" }}>
-        <div className="container header-inner">
-          <div style={{ display: "flex", alignItems: "center", gap: 18 }}>
-            <Link href="/" aria-label="Unpause home">
-              <Wordmark />
-            </Link>
-            <span style={{ fontWeight: 600, fontSize: 15, color: "var(--muted)" }}>Practice</span>
-          </div>
-          <div className="header-actions">
-            <Link href="/" className="btn btn-solid">
-              End session
-            </Link>
-          </div>
-        </div>
-      </header>
-    );
-  }
+  // The app area (dashboard, practice, debriefs) has its own sidebar instead.
+  if (isStudioPath(pathname)) return null;
 
   return (
     <>
@@ -70,13 +52,13 @@ export function SiteHeader() {
             <Link href="/login" className="btn btn-ghost">
               Log in
             </Link>
-            <Link href="/signup" className="btn btn-solid">
-              Sign up
+            <Link href="/dashboard" className="btn btn-solid">
+              Start practising
             </Link>
           </div>
         </div>
       </header>
-      <Link href="/signup" className={`mobile-cta${showMobileCta ? " in" : ""}`} aria-hidden={!showMobileCta}>
+      <Link href="/dashboard" className={`mobile-cta${showMobileCta ? " in" : ""}`} aria-hidden={!showMobileCta}>
         <span>Start practising — free</span>
         <span aria-hidden="true">→</span>
       </Link>

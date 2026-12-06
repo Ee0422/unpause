@@ -19,7 +19,7 @@ from ai.fusion import load_signal_events
 from audio.capture.replay import WavReplaySource
 from audio.features.stt import ChunkedEnglishSTT, resolve_stt_runtime
 from audio.feedback.echo_gate import HalfDuplexEchoGate
-from audio.feedback.tts import MockTTSBackend, WindowsSapiTTSBackend
+from audio.feedback.tts import KokoroTTSBackend, MockTTSBackend, WindowsSapiTTSBackend
 from audio.main import AudioCoachPipeline, main as audio_main
 from audio.schemas import AudioFrame, TranscriptWindow
 
@@ -618,6 +618,74 @@ class TestAudioPipelineIntegration(unittest.TestCase):
             self.assertGreater(len(suff_wpms), 0)
             self.assertTrue(all(w >= 105.0 for w in suff_wpms), msg=f"WPM dipped below 105: {suff_wpms}")
             self.assertEqual([a for a in summary["alerts"] if a["reason_code"] == "pace_too_slow"], [])
+
+    def test_kokoro_tts_backend_echo_gate_and_fallback(self) -> None:
+        import io
+        import wave
+
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(24000)
+            wf.writeframes(b"\x00\x00" * 240)
+        sample_wav = buf.getvalue()
+
+        class _FakeKokoroEngine:
+            def __init__(self, wav_out: bytes | None) -> None:
+                self.wav_out = wav_out
+                self.calls: list[tuple[str, str, float]] = []
+
+            def synthesize_wav(self, text: str, voice_id: str = "claire", speed: float = 1.02) -> bytes | None:
+                self.calls.append((text, voice_id, speed))
+                return self.wav_out
+
+        clock_ms = [1000]
+        gate = HalfDuplexEchoGate(tail_guard_ms=400)
+        played: list[bytes] = []
+        done_evt = threading.Event()
+
+        def _fake_play(wav_bytes: bytes) -> None:
+            self.assertTrue(gate.is_mic_muted(clock_ms[0]))
+            clock_ms[0] += 400
+            played.append(wav_bytes)
+            done_evt.set()
+
+        backend = KokoroTTSBackend(
+            echo_gate=gate,
+            clock_ms_fn=lambda: clock_ms[0],
+            fallback_to_sapi=False,
+            engine=_FakeKokoroEngine(sample_wav),
+            playback_fn=_fake_play,
+        )
+        try:
+            backend.speak("Slow down slightly.", now_ms=clock_ms[0])
+            self.assertTrue(done_evt.wait(timeout=3.0))
+            backend._queue.join()
+            self.assertEqual(played, [sample_wav])
+            # End at 1400 -> muted through 1799 (400 ms tail guard), unmuted at 1800.
+            self.assertTrue(gate.is_mic_muted(1799))
+            self.assertFalse(gate.is_mic_muted(1800))
+        finally:
+            backend.stop()
+
+        # Unavailable Kokoro returns None cleanly without crashing when fallback_to_sapi=False.
+        unavailable = KokoroTTSBackend(
+            echo_gate=HalfDuplexEchoGate(tail_guard_ms=400),
+            fallback_to_sapi=False,
+            engine=_FakeKokoroEngine(None),
+        )
+        try:
+            s_ms, e_ms = unavailable.speak("Test cue.", now_ms=500)
+            self.assertEqual(s_ms, 500)
+            self.assertGreater(e_ms, s_ms)
+            time.sleep(0.1)
+            self.assertEqual(unavailable.tts_errors, 0)
+        finally:
+            unavailable.stop()
+
+        leaked = [t.name for t in threading.enumerate() if t.is_alive() and t.name.startswith("unpause-kokoro")]
+        self.assertEqual(leaked, [])
 
 
 if __name__ == "__main__":

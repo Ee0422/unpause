@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import logging
 import os
 import queue
 import subprocess
 import threading
 import time
+import wave
 from pathlib import Path
-from typing import Callable, Protocol
+from typing import Any, Callable, Protocol
 
 from audio.feedback.echo_gate import HalfDuplexEchoGate
 
@@ -63,6 +65,185 @@ class MockTTSBackend:
 
     def stop(self) -> None:
         self._is_speaking = False
+
+
+class KokoroTTSBackend:
+    """TTSBackend wrapping `video_bridge.tts_engine.KokoroTTSEngine` with SAPI5 fallback."""
+
+    def __init__(
+        self,
+        echo_gate: HalfDuplexEchoGate | None = None,
+        voice_id: str = "claire",
+        speed: float = 1.02,
+        clock_ms_fn: Callable[[], int] | None = None,
+        fallback_to_sapi: bool = True,
+        engine: Any | None = None,
+        playback_fn: Callable[[bytes], None] | None = None,
+    ) -> None:
+        self.echo_gate = echo_gate
+        self.voice_id = str(voice_id or "claire")
+        self.speed = float(speed)
+        self._clock_ms_fn = clock_ms_fn or (lambda: int(time.monotonic() * 1000.0))
+        self.fallback_to_sapi = bool(fallback_to_sapi)
+        self._engine = engine
+        self._playback_fn = playback_fn
+        self._queue: queue.Queue[str | None] = queue.Queue(maxsize=1)
+        self._stop_event = threading.Event()
+        self._fallback_lock = threading.Lock()
+        self._sapi_fallback: WindowsSapiTTSBackend | None = None
+        self._is_speaking = False
+        self._tts_errors = 0
+        self._last_error: str | None = None
+        self._worker = threading.Thread(target=self._run_worker, daemon=True, name="unpause-kokoro-tts")
+        self._worker.start()
+
+    @property
+    def is_speaking(self) -> bool:
+        sapi = self._sapi_fallback
+        return self._is_speaking or (sapi is not None and sapi.is_speaking)
+
+    @property
+    def tts_errors(self) -> int:
+        return self._tts_errors
+
+    @property
+    def last_error(self) -> str | None:
+        return self._last_error
+
+    def _resolve_engine(self) -> Any | None:
+        if self._engine is not None:
+            return self._engine
+        try:
+            from video_bridge.tts_engine import get_tts_engine
+        except ImportError:
+            try:
+                from tts_engine import get_tts_engine  # type: ignore[import-not-found]
+            except Exception as exc:
+                self._last_error = str(exc)
+                return None
+        try:
+            self._engine = get_tts_engine()
+            return self._engine
+        except Exception as exc:
+            self._last_error = str(exc)
+            return None
+
+    @staticmethod
+    def _play_wav_bytes(wav_bytes: bytes) -> None:
+        try:
+            import numpy as np
+            import sounddevice as sd
+
+            with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+                channels = wf.getnchannels()
+                sr = wf.getframerate()
+                pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype="<i2")
+            if channels > 1:
+                pcm = pcm.reshape(-1, channels)
+            if pcm.size > 0:
+                sd.play(pcm, samplerate=sr, blocking=True)
+            return
+        except Exception:
+            if os.name == "nt":
+                import winsound
+
+                winsound.PlaySound(wav_bytes, winsound.SND_MEMORY)
+                return
+            raise
+
+    def _get_sapi_fallback(self) -> WindowsSapiTTSBackend:
+        with self._fallback_lock:
+            if self._sapi_fallback is None:
+                self._sapi_fallback = WindowsSapiTTSBackend(
+                    echo_gate=self.echo_gate,
+                    clock_ms_fn=self._clock_ms_fn,
+                )
+            return self._sapi_fallback
+
+    def _run_worker(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                text = self._queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if text is None:
+                self._queue.task_done()
+                break
+
+            clean_text = " ".join(text.replace("\r", " ").replace("\n", " ").split())
+            if not clean_text:
+                self._queue.task_done()
+                continue
+
+            start_ms = self._clock_ms_fn()
+            tts_started = False
+            try:
+                engine = self._resolve_engine()
+                wav_bytes = (
+                    engine.synthesize_wav(clean_text, voice_id=self.voice_id, speed=self.speed)
+                    if engine is not None
+                    else None
+                )
+                if wav_bytes:
+                    start_ms = self._clock_ms_fn()
+                    self._is_speaking = True
+                    tts_started = True
+                    if self.echo_gate is not None:
+                        self.echo_gate.on_tts_start(start_ms)
+                    if self._playback_fn is not None:
+                        self._playback_fn(wav_bytes)
+                    else:
+                        self._play_wav_bytes(wav_bytes)
+                    self._last_error = None
+                elif self.fallback_to_sapi and not self._stop_event.is_set():
+                    self._get_sapi_fallback().speak(clean_text, start_ms)
+            except Exception as exc:
+                self._tts_errors += 1
+                self._last_error = str(exc)
+                logger.warning("KokoroTTSBackend playback error: %s", exc)
+            finally:
+                self._is_speaking = False
+                if tts_started and self.echo_gate is not None:
+                    end_ms = max(start_ms, self._clock_ms_fn())
+                    self.echo_gate.on_tts_end(end_ms)
+                self._queue.task_done()
+
+    def speak(self, text: str, now_ms: int) -> tuple[int, int]:
+        """Enqueue a coaching cue on the non-blocking Kokoro worker thread."""
+        est_dur = max(700, max(1, len(text.split())) * 280)
+        try:
+            self._queue.put_nowait(text)
+        except queue.Full:
+            try:
+                self._queue.get_nowait()
+                self._queue.task_done()
+            except queue.Empty:
+                pass
+            try:
+                self._queue.put_nowait(text)
+            except queue.Full:
+                pass
+        return int(now_ms), int(now_ms) + est_dur
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        while True:
+            try:
+                self._queue.get_nowait()
+                self._queue.task_done()
+            except queue.Empty:
+                break
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            pass
+        if self._worker.is_alive() and threading.current_thread() is not self._worker:
+            self._worker.join(timeout=3.0)
+        with self._fallback_lock:
+            sapi = self._sapi_fallback
+            self._sapi_fallback = None
+        if sapi is not None:
+            sapi.stop()
 
 
 class WindowsSapiTTSBackend:
@@ -398,3 +579,182 @@ class PiperTTSBackend:
 
     def stop(self) -> None:
         self._is_speaking = False
+
+
+class KokoroTTSBackend:
+    """TTSBackend wrapping `video_bridge.tts_engine.KokoroTTSEngine` with SAPI5 fallback."""
+
+    def __init__(
+        self,
+        echo_gate: HalfDuplexEchoGate | None = None,
+        voice_id: str = "claire",
+        speed: float = 1.02,
+        clock_ms_fn: Callable[[], int] | None = None,
+        fallback_to_sapi: bool = True,
+        engine: Any | None = None,
+        playback_fn: Callable[[bytes], None] | None = None,
+    ) -> None:
+        self.echo_gate = echo_gate
+        self.voice_id = str(voice_id or "claire")
+        self.speed = float(speed)
+        self._clock_ms_fn = clock_ms_fn or (lambda: int(time.monotonic() * 1000.0))
+        self.fallback_to_sapi = bool(fallback_to_sapi)
+        self._engine = engine
+        self._playback_fn = playback_fn
+        self._queue: queue.Queue[str | None] = queue.Queue(maxsize=1)
+        self._stop_event = threading.Event()
+        self._fallback_lock = threading.Lock()
+        self._sapi_fallback: WindowsSapiTTSBackend | None = None
+        self._is_speaking = False
+        self._tts_errors = 0
+        self._last_error: str | None = None
+        self._worker = threading.Thread(target=self._run_worker, daemon=True, name="unpause-kokoro-tts")
+        self._worker.start()
+
+    @property
+    def is_speaking(self) -> bool:
+        sapi = self._sapi_fallback
+        return self._is_speaking or (sapi is not None and sapi.is_speaking)
+
+    @property
+    def tts_errors(self) -> int:
+        return self._tts_errors
+
+    @property
+    def last_error(self) -> str | None:
+        return self._last_error
+
+    def _resolve_engine(self) -> Any | None:
+        if self._engine is not None:
+            return self._engine
+        try:
+            from video_bridge.tts_engine import get_tts_engine
+        except ImportError:
+            try:
+                from tts_engine import get_tts_engine  # type: ignore[import-not-found]
+            except Exception as exc:
+                self._last_error = str(exc)
+                return None
+        try:
+            self._engine = get_tts_engine()
+            return self._engine
+        except Exception as exc:
+            self._last_error = str(exc)
+            return None
+
+    @staticmethod
+    def _play_wav_bytes(wav_bytes: bytes) -> None:
+        try:
+            import numpy as np
+            import sounddevice as sd
+
+            with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+                channels = wf.getnchannels()
+                sr = wf.getframerate()
+                pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype="<i2")
+            if channels > 1:
+                pcm = pcm.reshape(-1, channels)
+            if pcm.size > 0:
+                sd.play(pcm, samplerate=sr, blocking=True)
+            return
+        except Exception:
+            if os.name == "nt":
+                import winsound
+
+                winsound.PlaySound(wav_bytes, winsound.SND_MEMORY)
+                return
+            raise
+
+    def _get_sapi_fallback(self) -> WindowsSapiTTSBackend:
+        with self._fallback_lock:
+            if self._sapi_fallback is None:
+                self._sapi_fallback = WindowsSapiTTSBackend(
+                    echo_gate=self.echo_gate,
+                    clock_ms_fn=self._clock_ms_fn,
+                )
+            return self._sapi_fallback
+
+    def _run_worker(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                text = self._queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if text is None:
+                self._queue.task_done()
+                break
+
+            clean_text = " ".join(text.replace("\r", " ").replace("\n", " ").split())
+            if not clean_text:
+                self._queue.task_done()
+                continue
+
+            start_ms = self._clock_ms_fn()
+            tts_started = False
+            try:
+                engine = self._resolve_engine()
+                wav_bytes = (
+                    engine.synthesize_wav(clean_text, voice_id=self.voice_id, speed=self.speed)
+                    if engine is not None
+                    else None
+                )
+                if wav_bytes:
+                    start_ms = self._clock_ms_fn()
+                    self._is_speaking = True
+                    tts_started = True
+                    if self.echo_gate is not None:
+                        self.echo_gate.on_tts_start(start_ms)
+                    if self._playback_fn is not None:
+                        self._playback_fn(wav_bytes)
+                    else:
+                        self._play_wav_bytes(wav_bytes)
+                    self._last_error = None
+                elif self.fallback_to_sapi and not self._stop_event.is_set():
+                    self._get_sapi_fallback().speak(clean_text, start_ms)
+            except Exception as exc:
+                self._tts_errors += 1
+                self._last_error = str(exc)
+                logger.warning("KokoroTTSBackend playback error: %s", exc)
+            finally:
+                self._is_speaking = False
+                if tts_started and self.echo_gate is not None:
+                    end_ms = max(start_ms, self._clock_ms_fn())
+                    self.echo_gate.on_tts_end(end_ms)
+                self._queue.task_done()
+
+    def speak(self, text: str, now_ms: int) -> tuple[int, int]:
+        """Enqueue a coaching cue on the non-blocking Kokoro worker thread."""
+        est_dur = max(700, max(1, len(text.split())) * 280)
+        try:
+            self._queue.put_nowait(text)
+        except queue.Full:
+            try:
+                self._queue.get_nowait()
+                self._queue.task_done()
+            except queue.Empty:
+                pass
+            try:
+                self._queue.put_nowait(text)
+            except queue.Full:
+                pass
+        return int(now_ms), int(now_ms) + est_dur
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        while True:
+            try:
+                self._queue.get_nowait()
+                self._queue.task_done()
+            except queue.Empty:
+                break
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            pass
+        if self._worker.is_alive() and threading.current_thread() is not self._worker:
+            self._worker.join(timeout=3.0)
+        with self._fallback_lock:
+            sapi = self._sapi_fallback
+            self._sapi_fallback = None
+        if sapi is not None:
+            sapi.stop()

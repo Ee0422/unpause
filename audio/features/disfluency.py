@@ -7,7 +7,23 @@ from typing import Sequence
 
 from audio.schemas import DisfluencyHit, WordToken
 
-CORE_FILLERS: frozenset[str] = frozenset({"um", "uh", "umm", "uhh", "er", "erm", "ah", "hmm"})
+CORE_FILLERS: frozenset[str] = frozenset(
+    {"um", "uh", "umm", "uhh", "uhm", "er", "erm", "ah", "hmm", "hm", "ehm", "em", "eh", "mm"}
+)
+
+# Vocal hesitations in any spelling Whisper produces: "ehm", "emm", "uhhm", "ummmm", "hmmm",
+# "ahh", "mhm", and hyphen-joined runs like "um-um". Real words ("am", "him", "hem", "a") never match.
+_VOCAL_FILLER_RE = re.compile(r"(?:u+h*m+|u+h+|e+h+m*|e+m+|e+r+m*|a+h+m*|h+m+|m+h*m+)")
+
+
+def is_vocal_filler(token: str) -> bool:
+    """True for a normalized token that is a vocal hesitation (um/uh/ehm/hmm…), however it is spelled."""
+    if not token:
+        return False
+    if token in CORE_FILLERS:
+        return True
+    parts = [p for p in token.split("-") if p]
+    return bool(parts) and all(_VOCAL_FILLER_RE.fullmatch(p) for p in parts)
 DISCOURSE_SINGLES: frozenset[str] = frozenset({"like", "basically", "actually", "literally"})
 DISCOURSE_BIGRAMS: frozenset[tuple[str, str]] = frozenset(
     {("you", "know"), ("i", "mean"), ("sort", "of"), ("kind", "of")}
@@ -103,11 +119,13 @@ def detect_disfluencies(
             )
 
     # 2. Core vocalized fillers & single-word discourse fillers.
-    single_filler_vocab = CORE_FILLERS | DISCOURSE_SINGLES
+    def _is_single_filler(tok: str) -> bool:
+        return tok in DISCOURSE_SINGLES or is_vocal_filler(tok)
+
     for idx, tok in enumerate(norm_tokens):
         if idx in consumed:
             continue
-        if tok in single_filler_vocab:
+        if _is_single_filler(tok):
             consumed.add(idx)
             hits.append(
                 DisfluencyHit(
@@ -130,7 +148,7 @@ def detect_disfluencies(
         preceded_by_sentence_end = idx > 0 and words[idx - 1].word.rstrip().endswith((".", "?", "!"))
         pre_gap_ms = (words[idx].start_ms - words[idx - 1].end_ms) if idx > 0 else 0
         post_gap_ms = (words[idx + 1].start_ms - words[idx].end_ms) if idx + 1 < len(words) else 0
-        next_is_filler = idx + 1 < len(norm_tokens) and norm_tokens[idx + 1] in single_filler_vocab
+        next_is_filler = idx + 1 < len(norm_tokens) and _is_single_filler(norm_tokens[idx + 1])
 
         if (
             at_utterance_start
@@ -150,6 +168,11 @@ def detect_disfluencies(
                 )
             )
 
+    # A "repeat" straddling a sentence end ("…reporting system. System.") is a Whisper chunk-edge
+    # artifact, not a stutter; real stutters come out as "we we" or "We, we".
+    def _ends_sentence(i: int) -> bool:
+        return words[i].word.rstrip().endswith((".", "?", "!"))
+
     # 4. Immediate bigram repetitions (check before single repetitions to avoid double counting).
     rep_consumed: set[int] = set()
     for idx in range(2, len(words) - 1):
@@ -158,7 +181,7 @@ def detect_disfluencies(
             continue
         first_pair = (norm_tokens[idx - 2], norm_tokens[idx - 1])
         second_pair = (norm_tokens[idx], norm_tokens[idx + 1])
-        if first_pair[0] and first_pair[1] and first_pair == second_pair:
+        if first_pair[0] and first_pair[1] and first_pair == second_pair and not _ends_sentence(idx - 1):
             gap_ms = words[idx].start_ms - words[idx - 1].end_ms
             if gap_ms <= repetition_max_gap_ms:
                 rep_consumed.update((idx, idx + 1))
@@ -179,6 +202,8 @@ def detect_disfluencies(
         curr_tok = norm_tokens[idx]
         prev_tok = norm_tokens[idx - 1]
         if not curr_tok or curr_tok != prev_tok or curr_tok in REPETITION_ALLOWLIST:
+            continue
+        if _ends_sentence(idx - 1):
             continue
         gap_ms = words[idx].start_ms - words[idx - 1].end_ms
         if gap_ms <= repetition_max_gap_ms:

@@ -26,7 +26,13 @@ from audio.features.stt import ChunkedEnglishSTT, DevicePreference
 from audio.features.vad import VadBackendName, VoiceActivityDetector
 from audio.feedback.echo_gate import HalfDuplexEchoGate
 from audio.feedback.policy import CoachingPolicy
-from audio.feedback.tts import MockTTSBackend, PiperTTSBackend, TTSBackend, WindowsSapiTTSBackend
+from audio.feedback.tts import (
+    KokoroTTSBackend,
+    MockTTSBackend,
+    PiperTTSBackend,
+    TTSBackend,
+    WindowsSapiTTSBackend,
+)
 from audio.schemas import AcousticFeatures, AudioFrame, DimensionMetrics, FeedbackEvent, SessionScore
 
 logger = logging.getLogger(__name__)
@@ -305,6 +311,7 @@ class AudioCoachPipeline:
                 metrics=dm,
                 recent_pauses=self.extractor.pauses,
                 active_pause_ms=feats.active_pause_ms,
+                repetitions=[d for d in tw.disfluencies if d.kind == "repetition"],
             )
             score = compute_session_score(
                 t_ms=dm.t_ms,
@@ -523,6 +530,7 @@ class AudioCoachPipeline:
                             metrics=dm,
                             recent_pauses=self.extractor.pauses,
                             active_pause_ms=self._last_feats.active_pause_ms,
+                            repetitions=[d for d in final_tw.disfluencies if d.kind == "repetition"],
                         )
                         flushed_dm = dm
                         flushed_score = compute_session_score(
@@ -618,7 +626,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--tts",
-        choices=["sapi", "mock", "piper"],
+        choices=["sapi", "kokoro", "mock", "piper"],
         default=None,
         help="TTS backend (default: sapi in live mode, mock in replay mode).",
     )
@@ -672,6 +680,8 @@ def _build_tts(
         return MockTTSBackend(echo_gate=echo_gate)
     if tts_choice == "sapi":
         return WindowsSapiTTSBackend(echo_gate=echo_gate, clock_ms_fn=clock_ms_fn)
+    if tts_choice == "kokoro":
+        return KokoroTTSBackend(echo_gate=echo_gate, clock_ms_fn=clock_ms_fn)
     if tts_choice == "piper":
         if not piper_model:
             raise ValueError("--piper-model is required when --tts piper")
