@@ -150,10 +150,73 @@ def _samples_to_wav_bytes(samples: np.ndarray, sample_rate: int) -> bytes:
     return buf.getvalue()
 
 
+_ABBREV_ENDINGS = (
+    "e.g.",
+    "i.e.",
+    "mr.",
+    "mrs.",
+    "ms.",
+    "dr.",
+    "prof.",
+    "vs.",
+    "etc.",
+    "fig.",
+    "no.",
+    "approx.",
+)
+
+
+def split_tts_sentences(text: str, min_split_chars: int = 110) -> list[str]:
+    """Split longer TTS text into clean sentence chunks for fast pipelined synthesis."""
+    cleaned = " ".join((text or "").split()).strip()
+    if not cleaned:
+        return []
+    if len(cleaned) <= min_split_chars:
+        return [cleaned]
+
+    chunks: list[str] = []
+    start = 0
+    n = len(cleaned)
+    i = 0
+    while i < n:
+        ch = cleaned[i]
+        if ch in ".!?":
+            # Skip decimals like 2.5 or acronyms with immediate letter/digit after dot.
+            if ch == "." and i > 0 and i + 1 < n and cleaned[i - 1].isdigit() and cleaned[i + 1].isdigit():
+                i += 1
+                continue
+            j = i + 1
+            while j < n and cleaned[j] in "\"'”’)":
+                j += 1
+            if j < n and cleaned[j].isspace():
+                candidate = cleaned[start:j].strip()
+                lower_tail = candidate.lower().rstrip("\"'”’)")
+                if ch == "." and any(lower_tail.endswith(abbr) for abbr in _ABBREV_ENDINGS):
+                    i = j + 1
+                    continue
+                if candidate:
+                    chunks.append(candidate)
+                while j < n and cleaned[j].isspace():
+                    j += 1
+                start = j
+                i = j
+                continue
+        i += 1
+
+    tail = cleaned[start:].strip()
+    if tail:
+        if chunks and len(tail) < 12:
+            chunks[-1] = f"{chunks[-1]} {tail}".strip()
+        else:
+            chunks.append(tail)
+    return chunks or [cleaned]
+
+
 class KokoroTTSEngine:
     """Thread-safe singleton wrapping Kokoro-ONNX with background warm-up."""
 
     MAX_CACHE_ITEMS = 64
+    MAX_CACHE_CHARS = 900
 
     def __init__(self, cache_dir: Path | None = None) -> None:
         self.cache_dir = cache_dir or _default_cache_dir()
@@ -162,6 +225,7 @@ class KokoroTTSEngine:
         self.premade_dir = self.cache_dir / "premade"
         self._init_lock = threading.Lock()
         self._synth_lock = threading.Lock()
+        self._cache_lock = threading.Lock()
         self._prewarm_lock = threading.Lock()
         self._kokoro: Any = None
         self._loading = False
@@ -169,6 +233,7 @@ class KokoroTTSEngine:
         self._warmup_started = False
         self._prewarmed_voices: set[str] = set()
         self._wav_cache: OrderedDict[tuple[str, float, str], bytes] = OrderedDict()
+        self._inflight: dict[tuple[str, float, str], threading.Event] = {}
 
     def _disk_cache_path(self, voice_id: str, speed: float, cleaned_text: str) -> Path:
         digest = hashlib.sha256(f"{voice_id}|{speed:.2f}|{cleaned_text}".encode("utf-8")).hexdigest()[:16]
@@ -314,48 +379,88 @@ class KokoroTTSEngine:
         cache_key = (vid, clamped_speed, cleaned)
         disk_path = self._disk_cache_path(vid, clamped_speed, cleaned)
 
-        with self._synth_lock:
+        with self._cache_lock:
             cached = self._wav_cache.get(cache_key)
             if cached is not None:
                 self._wav_cache.move_to_end(cache_key)
                 return cached
 
-            if disk_path.exists() and disk_path.stat().st_size > 44:
-                try:
-                    disk_bytes = disk_path.read_bytes()
-                    if disk_bytes:
-                        self._wav_cache[cache_key] = disk_bytes
-                        return disk_bytes
-                except OSError:
-                    pass
-
-            if self._kokoro is None:
-                if self.model_path.exists() and self.voices_path.exists():
-                    self.ensure_loaded(download_if_missing=False)
-                if self._kokoro is None:
-                    return None
-
+        if disk_path.exists() and disk_path.stat().st_size > 44:
             try:
-                samples, sample_rate = self._kokoro.create(
-                    cleaned[:900],
-                    voice=str(preset["kokoro_voice"]),
-                    speed=clamped_speed,
-                    lang=str(preset["lang"]),
-                )
-                wav_bytes = _samples_to_wav_bytes(samples, sample_rate)
-            except Exception as exc:
-                with self._init_lock:
-                    self._error = str(exc)
-                return None
+                disk_bytes = disk_path.read_bytes()
+                if disk_bytes:
+                    with self._cache_lock:
+                        self._wav_cache[cache_key] = disk_bytes
+                        self._wav_cache.move_to_end(cache_key)
+                        while len(self._wav_cache) > self.MAX_CACHE_ITEMS:
+                            self._wav_cache.popitem(last=False)
+                    return disk_bytes
+            except OSError:
+                pass
+
+        wait_ev: threading.Event | None = None
+        ev: threading.Event | None = None
+        with self._cache_lock:
+            cached = self._wav_cache.get(cache_key)
+            if cached is not None:
+                self._wav_cache.move_to_end(cache_key)
+                return cached
+            wait_ev = self._inflight.get(cache_key)
+            if wait_ev is None:
+                ev = threading.Event()
+                self._inflight[cache_key] = ev
+
+        if wait_ev is not None:
+            wait_ev.wait(timeout=30.0)
+            with self._cache_lock:
+                cached = self._wav_cache.get(cache_key)
+                if cached is not None:
+                    self._wav_cache.move_to_end(cache_key)
+                    return cached
+            return None
+
+        assert ev is not None
+        try:
+            with self._synth_lock:
+                with self._cache_lock:
+                    cached = self._wav_cache.get(cache_key)
+                    if cached is not None:
+                        self._wav_cache.move_to_end(cache_key)
+                        return cached
+
+                if self._kokoro is None:
+                    if self.model_path.exists() and self.voices_path.exists():
+                        self.ensure_loaded(download_if_missing=False)
+                    if self._kokoro is None:
+                        return None
+
+                try:
+                    samples, sample_rate = self._kokoro.create(
+                        cleaned[:900],
+                        voice=str(preset["kokoro_voice"]),
+                        speed=clamped_speed,
+                        lang=str(preset["lang"]),
+                    )
+                    wav_bytes = _samples_to_wav_bytes(samples, sample_rate)
+                except Exception as exc:
+                    with self._init_lock:
+                        self._error = str(exc)
+                    return None
 
             if wav_bytes:
                 if cleaned in _STATIC_PREMADE_SET:
                     self._write_disk_cache(disk_path, wav_bytes)
-                if len(cleaned) <= 280:
-                    self._wav_cache[cache_key] = wav_bytes
-                    while len(self._wav_cache) > self.MAX_CACHE_ITEMS:
-                        self._wav_cache.popitem(last=False)
+                if len(cleaned) <= self.MAX_CACHE_CHARS:
+                    with self._cache_lock:
+                        self._wav_cache[cache_key] = wav_bytes
+                        self._wav_cache.move_to_end(cache_key)
+                        while len(self._wav_cache) > self.MAX_CACHE_ITEMS:
+                            self._wav_cache.popitem(last=False)
             return wav_bytes or None
+        finally:
+            with self._cache_lock:
+                self._inflight.pop(cache_key, None)
+                ev.set()
 
 
 _ENGINE_LOCK = threading.Lock()

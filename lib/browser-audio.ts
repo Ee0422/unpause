@@ -220,6 +220,100 @@ export class BrowserMicStreamer {
   }
 }
 
+export interface SpeechProgress {
+  text: string;
+  phase: "loading" | "speaking" | "done";
+  speaking: boolean;
+  progress: number;
+  charIndex: number | null;
+  segmentStart: number;
+  segmentEnd: number;
+  segmentProgress: number;
+}
+
+export interface TtsSentenceSegment {
+  text: string;
+  start: number;
+  end: number;
+}
+
+const ABBREV_ENDINGS = [
+  "e.g.",
+  "i.e.",
+  "mr.",
+  "mrs.",
+  "ms.",
+  "dr.",
+  "prof.",
+  "vs.",
+  "etc.",
+  "fig.",
+  "no.",
+  "approx.",
+];
+
+export function splitTtsSentences(text: string, minSplitChars = 110): TtsSentenceSegment[] {
+  const cleaned = (text || "").replace(/\s+/g, " ").trim();
+  if (!cleaned) return [];
+  if (cleaned.length <= minSplitChars) {
+    return [{ text: cleaned, start: 0, end: cleaned.length }];
+  }
+
+  const segments: TtsSentenceSegment[] = [];
+  let start = 0;
+  const n = cleaned.length;
+  let i = 0;
+  while (i < n) {
+    const ch = cleaned[i];
+    if (ch === "." || ch === "!" || ch === "?") {
+      if (
+        ch === "." &&
+        i > 0 &&
+        i + 1 < n &&
+        /\d/.test(cleaned[i - 1]) &&
+        /\d/.test(cleaned[i + 1])
+      ) {
+        i += 1;
+        continue;
+      }
+      let j = i + 1;
+      while (j < n && `"'”’)`.includes(cleaned[j])) {
+        j += 1;
+      }
+      if (j < n && /\s/.test(cleaned[j])) {
+        const candidate = cleaned.slice(start, j).trim();
+        const lowerTail = candidate.toLowerCase().replace(/["'”’)]+$/, "");
+        if (ch === "." && ABBREV_ENDINGS.some((abbr) => lowerTail.endsWith(abbr))) {
+          i = j + 1;
+          continue;
+        }
+        if (candidate) {
+          segments.push({ text: candidate, start, end: j });
+        }
+        while (j < n && /\s/.test(cleaned[j])) {
+          j += 1;
+        }
+        start = j;
+        i = j;
+        continue;
+      }
+    }
+    i += 1;
+  }
+
+  const tail = cleaned.slice(start).trim();
+  if (tail) {
+    if (segments.length > 0 && tail.length < 12) {
+      const prev = segments[segments.length - 1];
+      prev.text = `${prev.text} ${tail}`.trim();
+      prev.end = cleaned.length;
+    } else {
+      segments.push({ text: tail, start, end: cleaned.length });
+    }
+  }
+  return segments.length > 0 ? segments : [{ text: cleaned, start: 0, end: cleaned.length }];
+}
+
 const SILENT_WAV_DATA_URI =
   "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
 
@@ -232,9 +326,51 @@ export class UnifiedSpeechPlayer {
   private playing = false;
   private settleCurrent: (() => void) | null = null;
   private onPlayingChange?: (playing: boolean) => void;
+  private onProgress?: (state: SpeechProgress) => void;
+  private progressTimer: ReturnType<typeof setInterval> | null = null;
+  private rafId: number | null = null;
+  private currentText = "";
 
-  constructor(onPlayingChange?: (playing: boolean) => void) {
+  constructor(
+    onPlayingChange?: (playing: boolean) => void,
+    onProgress?: (state: SpeechProgress) => void
+  ) {
     this.onPlayingChange = onPlayingChange;
+    this.onProgress = onProgress;
+  }
+
+  private clearProgressTimer() {
+    if (this.progressTimer !== null) {
+      clearInterval(this.progressTimer);
+      this.progressTimer = null;
+    }
+    if (this.rafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+  }
+
+  private emitProgress(
+    phase: SpeechProgress["phase"],
+    speaking: boolean,
+    progress: number,
+    charIndex: number | null = null,
+    segmentStart = 0,
+    segmentEnd = this.currentText.length,
+    segmentProgress = progress
+  ) {
+    if (!this.onProgress || !this.currentText) return;
+    const clamp = (v: number) => Math.max(0, Math.min(1, Number.isFinite(v) ? v : 0));
+    this.onProgress({
+      text: this.currentText,
+      phase,
+      speaking,
+      progress: clamp(progress),
+      charIndex,
+      segmentStart,
+      segmentEnd,
+      segmentProgress: clamp(segmentProgress),
+    });
   }
 
   get isPlaying(): boolean {
@@ -278,6 +414,8 @@ export class UnifiedSpeechPlayer {
 
   stop() {
     this.playSeq += 1;
+    this.clearProgressTimer();
+    const wasPlaying = this.playing;
     // Settle any in-flight speak() promise so callers awaiting it are never left hanging.
     const settle = this.settleCurrent;
     this.settleCurrent = null;
@@ -308,10 +446,13 @@ export class UnifiedSpeechPlayer {
         window.speechSynthesis.cancel();
       } catch {}
     }
+    if (wasPlaying && this.currentText) {
+      this.emitProgress("done", false, 1, null, 0, this.currentText.length, 1);
+    }
     this.setPlaying(false);
   }
 
-  private speakViaBrowser(text: string, seq: number): Promise<void> {
+  private speakViaBrowser(text: string, seq: number, charOffset = 0): Promise<void> {
     return new Promise((resolve) => {
       if (typeof window === "undefined" || !("speechSynthesis" in window)) {
         resolve();
@@ -319,6 +460,9 @@ export class UnifiedSpeechPlayer {
       }
       try {
         window.speechSynthesis.cancel();
+        const fullLen = Math.max(1, this.currentText.length);
+        this.emitProgress("speaking", true, charOffset / fullLen, charOffset, charOffset, fullLen, 0);
+
         const utter = new SpeechSynthesisUtterance(text);
         utter.rate = 1.02;
         const voices = window.speechSynthesis.getVoices();
@@ -328,22 +472,46 @@ export class UnifiedSpeechPlayer {
         if (engVoice) utter.voice = engVoice;
 
         let settled = false;
+        let sawBoundary = false;
+        const startedAt = Date.now();
+        const estMs = Math.max(1600, text.length * 62);
+
         const finish = () => {
           if (settled) return;
           settled = true;
+          this.clearProgressTimer();
           if (this.playSeq === seq) {
+            this.emitProgress("done", false, 1, this.currentText.length, 0, fullLen, 1);
             this.setPlaying(false);
           }
           resolve();
         };
 
+        utter.onboundary = (ev) => {
+          if (this.playSeq !== seq) return;
+          sawBoundary = true;
+          const idx = charOffset + (typeof ev.charIndex === "number" ? ev.charIndex : 0);
+          const segRatio = (typeof ev.charIndex === "number" ? ev.charIndex : 0) / Math.max(1, text.length);
+          this.emitProgress("speaking", true, idx / fullLen, idx, charOffset, fullLen, segRatio);
+        };
         utter.onend = finish;
         utter.onerror = finish;
+
+        this.clearProgressTimer();
+        this.progressTimer = setInterval(() => {
+          if (this.playSeq !== seq || sawBoundary) return;
+          const segRatio = Math.min(0.95, (Date.now() - startedAt) / estMs);
+          const overall = (charOffset + segRatio * text.length) / fullLen;
+          this.emitProgress("speaking", true, overall, null, charOffset, fullLen, segRatio);
+        }, 65);
+
         window.speechSynthesis.speak(utter);
         // Safety timeout in case a browser forgets to fire onend.
         setTimeout(finish, Math.min(25000, Math.max(4000, text.length * 110)));
       } catch {
+        this.clearProgressTimer();
         if (this.playSeq === seq) {
+          this.emitProgress("done", false, 1, null, 0, this.currentText.length, 1);
           this.setPlaying(false);
         }
         resolve();
@@ -351,13 +519,126 @@ export class UnifiedSpeechPlayer {
     });
   }
 
+  private async fetchKokoroBlob(
+    text: string,
+    voiceId: string,
+    sessionId: string,
+    signal: AbortSignal
+  ): Promise<Blob | null> {
+    const res = await fetch("/api/video-coach/tts", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Session-Id": sessionId,
+      },
+      body: JSON.stringify({ text, voice: voiceId }),
+      signal,
+    });
+    const ctype = (res.headers.get("content-type") || "").toLowerCase();
+    if (!res.ok || !ctype.startsWith("audio/")) {
+      return null;
+    }
+    const blob = await res.blob();
+    return blob.size > 0 ? blob : null;
+  }
+
+  private playKokoroBlob(
+    blob: Blob,
+    seq: number,
+    seg: TtsSentenceSegment,
+    fullLen: number,
+    isFinal: boolean
+  ): Promise<boolean> {
+    return new Promise((resolve) => {
+      if (this.playSeq !== seq) {
+        resolve(false);
+        return;
+      }
+
+      const url = URL.createObjectURL(blob);
+      this.currentUrl = url;
+      if (!this.sharedAudio) {
+        this.sharedAudio = new Audio();
+      }
+      const audio = this.sharedAudio;
+      audio.muted = false;
+      audio.volume = 1;
+      audio.src = url;
+
+      let done = false;
+      let startedSpeaking = false;
+
+      const finish = (ok: boolean) => {
+        if (done) return;
+        done = true;
+        this.clearProgressTimer();
+        this.settleCurrent = null;
+        audio.onplaying = null;
+        audio.onended = null;
+        audio.onerror = null;
+        if (this.currentUrl === url) {
+          URL.revokeObjectURL(url);
+          this.currentUrl = null;
+        }
+        if (ok && isFinal && this.playSeq === seq) {
+          this.emitProgress("done", false, 1, null, 0, fullLen, 1);
+          this.setPlaying(false);
+        }
+        resolve(ok);
+      };
+
+      this.settleCurrent = () => {
+        finish(false);
+      };
+
+      const startProgressLoop = () => {
+        if (done || this.playSeq !== seq) return;
+        startedSpeaking = true;
+        const step = () => {
+          if (done || this.playSeq !== seq) return;
+          const dur = audio.duration;
+          const cur = audio.currentTime;
+          if (startedSpeaking || cur > 0) {
+            const segRatio =
+              dur > 0 && Number.isFinite(dur) ? Math.min(1, cur / dur) : 0;
+            const overall =
+              fullLen > 0
+                ? (seg.start + segRatio * (seg.end - seg.start)) / fullLen
+                : segRatio;
+            this.emitProgress("speaking", true, overall, null, seg.start, seg.end, segRatio);
+          }
+          if (typeof requestAnimationFrame === "function") {
+            this.rafId = requestAnimationFrame(step);
+          }
+        };
+        if (typeof requestAnimationFrame === "function") {
+          this.rafId = requestAnimationFrame(step);
+        } else {
+          this.progressTimer = setInterval(step, 50);
+        }
+      };
+
+      audio.onplaying = () => {
+        startedSpeaking = true;
+      };
+      audio.onended = () => finish(true);
+      audio.onerror = () => finish(false);
+
+      this.clearProgressTimer();
+      startProgressLoop();
+      audio.play().catch(() => {
+        finish(false);
+      });
+    });
+  }
+
   async speak(
     text: string,
     voiceId: string,
     sessionId: string,
-    opts?: { interrupt?: boolean }
+    opts?: { interrupt?: boolean; pipelineSentences?: boolean }
   ): Promise<void> {
-    const cleaned = text.trim();
+    const cleaned = text.replace(/\s+/g, " ").trim();
     if (!cleaned) return;
 
     const interrupt = opts?.interrupt ?? true;
@@ -367,85 +648,69 @@ export class UnifiedSpeechPlayer {
 
     this.stop();
     const seq = this.playSeq;
+    this.currentText = cleaned;
     this.setPlaying(true);
 
     if (voiceId === "device") {
-      await this.speakViaBrowser(cleaned, seq);
+      await this.speakViaBrowser(cleaned, seq, 0);
       return;
     }
 
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
+    const fullLen = cleaned.length;
+    this.emitProgress("loading", true, 0, null, 0, fullLen, 0);
 
     try {
-      const res = await fetch("/api/video-coach/tts", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Session-Id": sessionId,
-        },
-        body: JSON.stringify({ text: cleaned, voice: voiceId }),
-        signal: ctrl.signal,
-      });
+      const segments: TtsSentenceSegment[] = opts?.pipelineSentences
+        ? splitTtsSentences(cleaned)
+        : [{ text: cleaned, start: 0, end: fullLen }];
 
-      if (this.playSeq !== seq) return;
+      let nextBlobPromise: Promise<Blob | null> | null = this.fetchKokoroBlob(
+        segments[0].text,
+        voiceId,
+        sessionId,
+        ctrl.signal
+      );
 
-      const ctype = (res.headers.get("content-type") || "").toLowerCase();
-      if (res.ok && ctype.startsWith("audio/")) {
-        const blob = await res.blob();
-        if (this.playSeq !== seq || blob.size === 0) return;
+      for (let i = 0; i < segments.length; i++) {
+        if (this.playSeq !== seq) return;
+        const seg = segments[i];
+        const blob = nextBlobPromise ? await nextBlobPromise : null;
+        if (this.playSeq !== seq) return;
 
-        const url = URL.createObjectURL(blob);
-        this.currentUrl = url;
-        if (!this.sharedAudio) {
-          this.sharedAudio = new Audio();
+        // Prefetch the next sentence in parallel while playing the current one.
+        nextBlobPromise =
+          i + 1 < segments.length
+            ? this.fetchKokoroBlob(segments[i + 1].text, voiceId, sessionId, ctrl.signal).catch(
+                () => null
+              )
+            : null;
+
+        if (!blob) {
+          await this.speakViaBrowser(cleaned.slice(seg.start), seq, seg.start);
+          return;
         }
-        const audio = this.sharedAudio;
-        audio.muted = false;
-        audio.volume = 1;
-        audio.src = url;
 
-        await new Promise<void>((resolve) => {
-          let done = false;
-          this.settleCurrent = () => {
-            done = true;
-            resolve();
-          };
-          const cleanup = () => {
-            if (done) return;
-            done = true;
-            this.settleCurrent = null;
-            audio.onended = null;
-            audio.onerror = null;
-            if (this.currentUrl === url) {
-              URL.revokeObjectURL(url);
-              this.currentUrl = null;
-            }
-            if (this.playSeq === seq) {
-              this.setPlaying(false);
-            }
-            resolve();
-          };
-          audio.onended = cleanup;
-          audio.onerror = cleanup;
-          audio.play().catch(async () => {
-            cleanup();
-            if (this.playSeq === seq) {
-              this.setPlaying(true);
-              await this.speakViaBrowser(cleaned, seq);
-            }
-          });
-        });
-        return;
+        const playedOk = await this.playKokoroBlob(
+          blob,
+          seq,
+          seg,
+          fullLen,
+          i === segments.length - 1
+        );
+        if (this.playSeq !== seq) return;
+        if (!playedOk) {
+          await this.speakViaBrowser(cleaned.slice(seg.start), seq, seg.start);
+          return;
+        }
       }
-
-      await this.speakViaBrowser(cleaned, seq);
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
         return;
       }
       if (this.playSeq === seq) {
-        await this.speakViaBrowser(cleaned, seq);
+        await this.speakViaBrowser(cleaned, seq, 0);
       }
     } finally {
       if (this.abortCtrl === ctrl) {

@@ -82,7 +82,9 @@ async function forward(method: "GET" | "POST", targetPath: string, req?: NextReq
               targetPath === "/interview/plan" ||
               targetPath === "/interview/turn-finish"
             ? 30000
-            : 15000
+            : targetPath === "/tts"
+              ? 25000
+              : 15000
       ),
     });
 
