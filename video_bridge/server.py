@@ -12,9 +12,11 @@ import asyncio
 import base64
 from collections import deque
 from contextlib import asynccontextmanager
+import hmac
 import json
 import os
 import re
+import shutil
 import sys
 import threading
 import time
@@ -263,6 +265,15 @@ class CoachSession:
             return OUT_DIR, "outputs"
         rel = f"outputs/sessions/{self.session_id}"
         return os.path.join(OUT_DIR, "sessions", self.session_id), rel
+
+    def _cleanup_session_out_dir(self) -> None:
+        if self.session_id == "local":
+            return
+        if (os.getenv("UNPAUSE_KEEP_SESSION_FILES") or "").strip().lower() in ("1", "true", "yes"):
+            return
+        session_out_abs, _ = self._session_out_dir()
+        if os.path.isdir(session_out_abs):
+            shutil.rmtree(session_out_abs, ignore_errors=True)
 
     def _stop_voice(self) -> None:
         if self.voice is not None:
@@ -1065,6 +1076,8 @@ class CoachSession:
             except Exception:
                 debrief = None
 
+        self._cleanup_session_out_dir()
+
         return {
             "ok": True,
             "debrief": debrief,
@@ -1083,6 +1096,10 @@ class CoachSession:
             pass
         with self._lock:
             self._stop_voice()
+        try:
+            self._cleanup_session_out_dir()
+        except Exception:
+            pass
 
 
 class SessionManager:
@@ -1106,6 +1123,33 @@ class SessionManager:
     def count(self) -> int:
         with self._lock:
             return len(self._sessions)
+
+    def health_probe(self) -> dict[str, Any]:
+        tts_status = get_tts_engine().status()
+        shared = self.shared
+        garments = getattr(shared.outfit, "garments", None)
+        return {
+            "ok": True,
+            "engine": "mediapipe" if shared.mp is not None else "haar_fallback",
+            "garment_detector": bool(garments and getattr(garments, "detector", None) is not None),
+            "voice_available": shared.voice_available,
+            "audio_available": AudioSessionRunner().is_available(mode="browser"),
+            "audio_running": False,
+            "ai_ready": is_gemini_configured(),
+            "tts_ready": tts_status["ready"],
+            "tts_loading": tts_status["loading"],
+            "default_voice": tts_status["default_voice"],
+            "active": False,
+            "calibrating": False,
+            "modes": {
+                "expression": True,
+                "gaze": True,
+                "distress": True,
+                "outfit": True,
+                "voice": False,
+            },
+            "active_sessions": self.count(),
+        }
 
     def get(self, raw_session_id: str | None) -> CoachSession:
         sid = _sanitize_session_id(raw_session_id)
@@ -1144,12 +1188,56 @@ class SessionManager:
             s.shutdown()
 
 
+class _PayloadTooLargeError(Exception):
+    pass
+
+
+class _SlidingWindowRateLimiter:
+    """Thread-safe per-key sliding-window rate limiter with bounded key memory."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._buckets: dict[str, deque[float]] = {}
+
+    def allow(self, key: str, limit: int, window_s: float = 60.0) -> bool:
+        if limit <= 0:
+            return True
+        now = time.monotonic()
+        cutoff = now - window_s
+        with self._lock:
+            if len(self._buckets) > 512:
+                stale = [k for k, dq in self._buckets.items() if not dq or dq[-1] <= cutoff]
+                for k in stale:
+                    self._buckets.pop(k, None)
+            dq = self._buckets.get(key)
+            if dq is None:
+                dq = deque()
+                self._buckets[key] = dq
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if len(dq) >= limit:
+                return False
+            dq.append(now)
+            return True
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
 def create_app(
     *,
     warmup_models: bool = True,
     shared_models: SharedVideoModels | None = None,
 ) -> FastAPI:
     manager = SessionManager(shared=shared_models)
+    rate_limiter = _SlidingWindowRateLimiter()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -1162,6 +1250,61 @@ def create_app(
             manager.shutdown_all()
 
     app = FastAPI(title="Unpause Practice Backend", lifespan=lifespan)
+
+    @app.middleware("http")
+    async def _security_and_rate_limit(request: Request, call_next):
+        if request.method == "OPTIONS":
+            return await call_next(request)
+
+        max_bytes = _env_int("UNPAUSE_MAX_BODY_BYTES", 10 * 1024 * 1024)
+        content_len_hdr = request.headers.get("content-length")
+        if max_bytes > 0 and content_len_hdr:
+            try:
+                if int(content_len_hdr) > max_bytes:
+                    return _json_response({"ok": False, "error": "Request payload too large."}, status_code=413)
+            except ValueError:
+                pass
+
+        expected_token = (os.getenv("UNPAUSE_INTERNAL_TOKEN") or "").strip()
+        if expected_token and request.url.path != "/health":
+            provided = (request.headers.get("x-internal-token") or "").strip()
+            if not hmac.compare_digest(provided, expected_token):
+                return _json_response({"ok": False, "error": "Unauthorized"}, status_code=401)
+
+        forwarded_for = (request.headers.get("x-forwarded-for") or "").strip()
+        if forwarded_for:
+            client_ip = forwarded_for.split(",", 1)[0].strip() or "unknown"
+        elif request.client and request.client.host:
+            client_ip = request.client.host
+        else:
+            client_ip = "unknown"
+
+        path = request.url.path
+        if path in ("/interview/plan", "/interview/turn-finish", "/interview/parse-resume"):
+            limit = _env_int("UNPAUSE_MAX_LLM_REQ_PER_MIN", 40)
+            if not rate_limiter.allow(f"llm:{client_ip}", limit, 60.0):
+                return Response(
+                    content=json.dumps(
+                        {"ok": False, "error": "Rate limit exceeded. Please wait a moment and try again."}
+                    ).encode("utf-8"),
+                    status_code=429,
+                    media_type="application/json",
+                    headers={"Retry-After": "30"},
+                )
+        elif path == "/tts":
+            limit = _env_int("UNPAUSE_MAX_TTS_REQ_PER_MIN", 90)
+            if not rate_limiter.allow(f"tts:{client_ip}", limit, 60.0):
+                return Response(
+                    content=json.dumps(
+                        {"ok": False, "error": "Rate limit exceeded. Please wait a moment and try again."}
+                    ).encode("utf-8"),
+                    status_code=429,
+                    media_type="application/json",
+                    headers={"Retry-After": "30"},
+                )
+
+        return await call_next(request)
+
     cors_raw = (os.getenv("UNPAUSE_CORS_ORIGINS") or "*").strip()
     origins = [o.strip() for o in cors_raw.split(",") if o.strip()] or ["*"]
     app.add_middleware(
@@ -1175,16 +1318,25 @@ def create_app(
     def _session_for(request: Request) -> CoachSession:
         return manager.get(request.headers.get("x-session-id"))
 
-    async def _read_json_body(request: Request) -> dict[str, Any]:
+    async def _read_raw_body(request: Request) -> bytes:
         raw = await request.body()
+        max_bytes = _env_int("UNPAUSE_MAX_BODY_BYTES", 10 * 1024 * 1024)
+        if max_bytes > 0 and len(raw) > max_bytes:
+            raise _PayloadTooLargeError()
+        return raw
+
+    async def _read_json_body(request: Request) -> dict[str, Any]:
+        raw = await _read_raw_body(request)
         if not raw:
             return {}
         return json.loads(raw.decode("utf-8"))
 
     @app.get("/health")
     def health(request: Request) -> Response:
-        sess = _session_for(request)
-        return _json_response(sess.health(active_sessions=manager.count()))
+        if request.headers.get("x-session-id"):
+            sess = _session_for(request)
+            return _json_response(sess.health(active_sessions=manager.count()))
+        return _json_response(manager.health_probe())
 
     @app.get("/voices")
     def voices() -> JSONResponse:
@@ -1223,7 +1375,7 @@ def create_app(
 
     @app.post("/audio/chunk")
     async def audio_chunk(request: Request) -> Response:
-        raw = await request.body()
+        raw = await _read_raw_body(request)
         hdr = (request.headers.get("x-tts-playing") or "").strip().lower()
         tts_playing = hdr in ("1", "true", "yes")
         res = _session_for(request).push_audio_chunk(raw, tts_playing=tts_playing)
@@ -1320,7 +1472,7 @@ def create_app(
 
     @app.post("/frame")
     async def process_frame_route(request: Request) -> Response:
-        raw = await request.body()
+        raw = await _read_raw_body(request)
         ctype = request.headers.get("content-type", "")
         seg = request.headers.get("x-coach-segment")
         obs_hdr = request.headers.get("x-coach-observing")
@@ -1334,7 +1486,7 @@ def create_app(
 
     @app.post("/outfit-check")
     async def outfit_check(request: Request) -> Response:
-        raw = await request.body()
+        raw = await _read_raw_body(request)
         ctype = request.headers.get("content-type", "")
         return _json_response(_session_for(request).run_outfit_check(raw or None, ctype))
 
@@ -1346,6 +1498,10 @@ def create_app(
     @app.post("/session/end")
     def session_end(request: Request) -> Response:
         return _json_response(_session_for(request).end_session())
+
+    @app.exception_handler(_PayloadTooLargeError)
+    async def _payload_too_large(_request: Request, _exc: _PayloadTooLargeError) -> Response:
+        return _json_response({"ok": False, "error": "Request payload too large."}, status_code=413)
 
     @app.exception_handler(Exception)
     async def _unhandled_exception(_request: Request, exc: Exception) -> Response:

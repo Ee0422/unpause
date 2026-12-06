@@ -1,6 +1,9 @@
 import type { NextRequest } from "next/server";
 
+export const maxDuration = 60;
+
 const BRIDGE_URL = (process.env.VIDEO_BRIDGE_URL || "http://127.0.0.1:8765").replace(/\/$/, "");
+const BRIDGE_TOKEN = (process.env.VIDEO_BRIDGE_TOKEN || "").trim();
 
 const GET_TARGETS: Record<string, string> = {
   health: "/health",
@@ -32,7 +35,7 @@ function offlineResponse() {
       ok: false,
       offline: true,
       error:
-        "Local video coach bridge is not running. Start it with: .\\.venv\\Scripts\\python.exe video_bridge\\server.py",
+        "The interview coach backend is waking up or temporarily unavailable. Please retry in a few seconds.",
     },
     { status: 200 }
   );
@@ -41,6 +44,13 @@ function offlineResponse() {
 async function forward(method: "GET" | "POST", targetPath: string, req?: NextRequest) {
   try {
     const headers: Record<string, string> = {};
+    if (BRIDGE_TOKEN) {
+      headers["X-Internal-Token"] = BRIDGE_TOKEN;
+    }
+    const forwardedFor = req?.headers.get("x-forwarded-for");
+    if (forwardedFor) {
+      headers["X-Forwarded-For"] = forwardedFor;
+    }
     const sessionId = req?.headers.get("x-session-id");
     if (sessionId) {
       headers["X-Session-Id"] = sessionId;

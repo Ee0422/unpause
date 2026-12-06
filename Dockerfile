@@ -26,10 +26,13 @@ COPY video /app/video
 COPY ai /app/ai
 COPY video_bridge /app/video_bridge
 
-# Pre-warm quantized Kokoro weights during build if PREWARM_MODELS=1
+# Verify Git LFS model weights are real binaries (not pointer stubs)
+RUN python -c "import os, sys; paths=['/app/video/deepfashion2.onnx', '/app/video/models/face_landmarker.task']; bad=[p for p in paths if not os.path.exists(p) or os.path.getsize(p) < 100000]; sys.exit('Missing/pointer Git LFS weights: ' + ', '.join(bad)) if bad else print('LFS_WEIGHTS_OK')"
+
+# Pre-warm quantized Kokoro weights, default voice cues, and Whisper STT during build if PREWARM_MODELS=1
 ARG PREWARM_MODELS=1
 RUN if [ "$PREWARM_MODELS" = "1" ]; then \
-      python -c "import sys; sys.path.insert(0, '/app/video_bridge'); from tts_engine import get_tts_engine; ok = get_tts_engine().ensure_loaded(download_if_missing=True); print('KOKORO_PREWARM:', ok)"; \
+      python -c "import os, sys; sys.path.insert(0, '/app/video_bridge'); from tts_engine import DEFAULT_VOICE_ID, STATIC_PREMADE_LINES, get_tts_engine; eng = get_tts_engine(); ok = eng.ensure_loaded(download_if_missing=True); [eng.synthesize_wav(line, voice_id=DEFAULT_VOICE_ID) for line in STATIC_PREMADE_LINES] if ok else None; print('KOKORO_PREWARM:', ok); from faster_whisper import WhisperModel; WhisperModel(os.environ.get('UNPAUSE_WHISPER_MODEL', 'base.en'), device='cpu', compute_type='int8'); print('WHISPER_PREWARM: True')"; \
     fi
 
 EXPOSE 8765
