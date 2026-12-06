@@ -2,7 +2,8 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { Suspense, useState } from "react";
+import { AuthDivider, GoogleButton } from "@/components/google-auth";
 
 export default function Login() {
   const router = useRouter();
@@ -22,6 +23,11 @@ export default function Login() {
           <p className="lede" style={{ fontSize: 16 }}>
             Your answers are waiting, and only you can see them.
           </p>
+
+          <Suspense fallback={null}>
+            <GoogleButton label="Continue with Google" />
+          </Suspense>
+          <AuthDivider />
 
           <div className="field">
             <label htmlFor="email">Email</label>

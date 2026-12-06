@@ -2,9 +2,10 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useScrollChrome, useMobileCta } from "@/lib/reveal";
 import { isStudioPath } from "@/lib/studio";
+import { createClient } from "@/lib/supabase/client";
 
 const navLinks = [
   { href: "/how-it-works", label: "How it works" },
@@ -12,6 +13,35 @@ const navLinks = [
   { href: "/about", label: "About" },
   { href: "/privacy", label: "Privacy" },
 ];
+
+type SessionUser = { email?: string; name?: string; avatar?: string | null };
+
+/** Reads the Supabase session on mount; null when unconfigured or signed out. */
+function useSessionUser(): SessionUser | null {
+  const [user, setUser] = useState<SessionUser | null>(null);
+
+  useEffect(() => {
+    const configured =
+      process.env.NEXT_PUBLIC_SUPABASE_URL && process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+    if (!configured) return;
+    const supabase = createClient();
+    supabase.auth.getUser().then(({ data }) => {
+      const u = data.user;
+      if (u) {
+        setUser({
+          email: u.email,
+          name:
+            (u.user_metadata?.full_name as string | undefined) ??
+            (u.user_metadata?.name as string | undefined) ??
+            u.email?.split("@")[0],
+          avatar: (u.user_metadata?.avatar_url as string | undefined) ?? null,
+        });
+      }
+    });
+  }, []);
+
+  return user;
+}
 
 export function Wordmark({ light = false }: { light?: boolean }) {
   return (
@@ -30,6 +60,7 @@ export function SiteHeader() {
   const hidden = useScrollChrome(progressRef);
   const showMobileCta = useMobileCta();
   const pathname = usePathname();
+  const user = useSessionUser();
   // The app area (dashboard, practice, debriefs) has its own sidebar instead.
   if (isStudioPath(pathname)) return null;
 
@@ -49,12 +80,35 @@ export function SiteHeader() {
             ))}
           </nav>
           <div className="header-actions">
-            <Link href="/login" className="btn btn-ghost">
-              Log in
-            </Link>
-            <Link href="/dashboard" className="btn btn-solid">
-              Start practising
-            </Link>
+            {user ? (
+              <>
+                <span className="header-user" title={user.email}>
+                  {user.avatar ? (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img src={user.avatar} alt="" className="header-avatar" />
+                  ) : (
+                    <span className="header-avatar header-avatar-fallback">
+                      {(user.name ?? "U").slice(0, 1).toUpperCase()}
+                    </span>
+                  )}
+                  <span className="header-user-name">{user.name ?? user.email}</span>
+                </span>
+                <form action="/auth/signout" method="post">
+                  <button type="submit" className="btn btn-ghost">
+                    Log out
+                  </button>
+                </form>
+              </>
+            ) : (
+              <>
+                <Link href="/login" className="btn btn-ghost">
+                  Log in
+                </Link>
+                <Link href="/dashboard" className="btn btn-solid">
+                  Start practising
+                </Link>
+              </>
+            )}
           </div>
         </div>
       </header>

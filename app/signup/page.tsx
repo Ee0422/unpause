@@ -2,7 +2,8 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { Suspense, useState } from "react";
+import { GoogleButton } from "@/components/google-auth";
 
 export default function Signup() {
   const router = useRouter();
@@ -24,6 +25,13 @@ export default function Signup() {
           <p className="lede" style={{ fontSize: 16 }}>
             Free in full. No card.
           </p>
+
+          <Suspense fallback={null}>
+            <GoogleButton label="Sign up with Google" />
+          </Suspense>
+          <div className="auth-divider" role="separator">
+            <span>or create an account with email</span>
+          </div>
 
           <div className="field">
             <label htmlFor="name">First name</label>
