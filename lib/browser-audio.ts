@@ -132,7 +132,7 @@ export class BrowserMicStreamer {
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     const ctx = new AudioCtx();
     if (ctx.state === "suspended") {
-      await ctx.resume().catch(() => {});
+      await ctx.resume().catch(() => { });
     }
 
     const src = ctx.createMediaStreamSource(stream);
@@ -237,7 +237,7 @@ export class BrowserMicStreamer {
             "X-TTS-Playing": batchGated ? "1" : "0",
           },
           body: merged.buffer as ArrayBuffer,
-        }).catch(() => {});
+        }).catch(() => { });
       }
     } finally {
       this.sending = false;
@@ -258,19 +258,19 @@ export class BrowserMicStreamer {
     this.onLevel?.(0);
     try {
       this.processorNode?.disconnect();
-    } catch {}
+    } catch { }
     try {
       this.sourceNode?.disconnect();
-    } catch {}
+    } catch { }
     try {
       this.gainNode?.disconnect();
-    } catch {}
+    } catch { }
     try {
       this.stream?.getTracks().forEach((t) => t.stop());
-    } catch {}
+    } catch { }
     try {
       this.audioCtx?.close();
-    } catch {}
+    } catch { }
     this.processorNode = null;
     this.sourceNode = null;
     this.gainNode = null;
@@ -377,6 +377,8 @@ const SILENT_WAV_DATA_URI =
   "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
 
 export class UnifiedSpeechPlayer {
+  private static readonly MAX_PREFETCH_CACHE = 16;
+
   private sharedAudio: HTMLAudioElement | null = null;
   private unlocked = false;
   private currentUrl: string | null = null;
@@ -389,6 +391,7 @@ export class UnifiedSpeechPlayer {
   private progressTimer: ReturnType<typeof setInterval> | null = null;
   private rafId: number | null = null;
   private currentText = "";
+  private blobCache = new Map<string, Promise<Blob | null>>();
 
   constructor(
     onPlayingChange?: (playing: boolean) => void,
@@ -396,6 +399,66 @@ export class UnifiedSpeechPlayer {
   ) {
     this.onPlayingChange = onPlayingChange;
     this.onProgress = onProgress;
+  }
+
+  private cacheKey(text: string, voiceId: string): string {
+    return `${voiceId}|${text.replace(/\s+/g, " ").trim()}`;
+  }
+
+  private putCache(key: string, promise: Promise<Blob | null>): void {
+    if (this.blobCache.size >= UnifiedSpeechPlayer.MAX_PREFETCH_CACHE) {
+      const oldest = this.blobCache.keys().next().value;
+      if (oldest !== undefined) {
+        this.blobCache.delete(oldest);
+      }
+    }
+    const tracked = promise
+      .then((blob) => {
+        if (!blob && this.blobCache.get(key) === tracked) {
+          this.blobCache.delete(key);
+        }
+        return blob;
+      })
+      .catch(() => {
+        if (this.blobCache.get(key) === tracked) {
+          this.blobCache.delete(key);
+        }
+        return null;
+      });
+    this.blobCache.set(key, tracked);
+  }
+
+  /** Pre-synthesizes and caches Kokoro WAV audio in the background so playback starts immediately. */
+  prefetch(text: string, voiceId: string, sessionId: string): Promise<boolean> {
+    if (typeof window === "undefined" || voiceId === "device") {
+      return Promise.resolve(false);
+    }
+    const cleaned = text.replace(/\s+/g, " ").trim();
+    if (!cleaned) return Promise.resolve(false);
+    const key = this.cacheKey(cleaned, voiceId);
+    const existing = this.blobCache.get(key);
+    if (existing) {
+      return existing.then((blob) => Boolean(blob && blob.size > 0));
+    }
+
+    const req = fetch("/api/video-coach/tts", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Session-Id": sessionId,
+      },
+      body: JSON.stringify({ text: cleaned, voice: voiceId }),
+    })
+      .then(async (res) => {
+        const ctype = (res.headers.get("content-type") || "").toLowerCase();
+        if (!res.ok || !ctype.startsWith("audio/")) return null;
+        const blob = await res.blob();
+        return blob.size > 0 ? blob : null;
+      })
+      .catch(() => null);
+
+    this.putCache(key, req);
+    return (this.blobCache.get(key) ?? req).then((blob) => Boolean(blob && blob.size > 0));
   }
 
   private clearProgressTimer() {
@@ -462,13 +525,13 @@ export class UnifiedSpeechPlayer {
               el.muted = false;
             }
             this.unlocked = true;
-          }).catch(() => {});
+          }).catch(() => { });
         } else {
           el.muted = false;
           this.unlocked = true;
         }
       }
-    } catch {}
+    } catch { }
   }
 
   stop() {
@@ -482,7 +545,7 @@ export class UnifiedSpeechPlayer {
     if (this.abortCtrl) {
       try {
         this.abortCtrl.abort();
-      } catch {}
+      } catch { }
       this.abortCtrl = null;
     }
     if (this.sharedAudio) {
@@ -492,18 +555,18 @@ export class UnifiedSpeechPlayer {
         this.sharedAudio.pause();
         this.sharedAudio.removeAttribute("src");
         this.sharedAudio.load();
-      } catch {}
+      } catch { }
     }
     if (this.currentUrl) {
       try {
         URL.revokeObjectURL(this.currentUrl);
-      } catch {}
+      } catch { }
       this.currentUrl = null;
     }
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       try {
         window.speechSynthesis.cancel();
-      } catch {}
+      } catch { }
     }
     if (wasPlaying && this.currentText) {
       this.emitProgress("done", false, 1, null, 0, this.currentText.length, 1);
@@ -584,6 +647,14 @@ export class UnifiedSpeechPlayer {
     sessionId: string,
     signal: AbortSignal
   ): Promise<Blob | null> {
+    const key = this.cacheKey(text, voiceId);
+    const cached = this.blobCache.get(key);
+    if (cached) {
+      const hit = await cached;
+      if (signal.aborted) return null;
+      if (hit && hit.size > 0) return hit;
+    }
+
     const res = await fetch("/api/video-coach/tts", {
       method: "POST",
       headers: {
@@ -598,7 +669,11 @@ export class UnifiedSpeechPlayer {
       return null;
     }
     const blob = await res.blob();
-    return blob.size > 0 ? blob : null;
+    if (blob.size > 0) {
+      this.putCache(key, Promise.resolve(blob));
+      return blob;
+    }
+    return null;
   }
 
   private playKokoroBlob(
@@ -742,8 +817,8 @@ export class UnifiedSpeechPlayer {
         nextBlobPromise =
           i + 1 < segments.length
             ? this.fetchKokoroBlob(segments[i + 1].text, voiceId, sessionId, ctrl.signal).catch(
-                () => null
-              )
+              () => null
+            )
             : null;
 
         if (!blob) {

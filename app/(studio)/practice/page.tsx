@@ -7,6 +7,7 @@ import DebriefView, { FeedbackIssues } from "@/components/debrief-view";
 import DeliveryDetailsDrawer from "@/components/delivery-details-drawer";
 import {
   MAX_SAVED_DEBRIEFS,
+  ROOM_EXIT_REQUEST_EVENT,
   ROOM_PHASE_EVENT,
   fmtDateLabel,
   loadHistory,
@@ -15,6 +16,7 @@ import {
   type FeedbackIssue,
   type LiveCameraStats,
   type LiveMetricsSnapshot,
+  type RoomExitRequestDetail,
   type SavedDebrief,
   type SessionScore,
   type SessionSummary,
@@ -40,6 +42,52 @@ type InterviewFocus = "mixed" | "technical" | "behavioral";
 type WhisperModelChoice = "base.en" | "small.en" | "tiny.en";
 type TurnStage = "asking" | "answering" | "evaluating" | "feedback";
 type CueTiming = "natural" | "immediate";
+type PrepStep = "mic" | "plan" | "engine" | "voice" | "ready";
+
+const PREP_TIPS = [
+  "Take a breath before answering — a 2-second pause reads as confidence.",
+  "Look toward the camera lens when landing your key point.",
+  "Lead with the headline of your answer, then back it up with one concrete example.",
+  "Speak at a steady conversational pace — clarity beats speed.",
+];
+
+const PREP_ORDER: Record<PrepStep, number> = {
+  mic: 0,
+  plan: 1,
+  engine: 2,
+  voice: 3,
+  ready: 4,
+};
+
+const PREP_PCT: Record<PrepStep, number> = {
+  mic: 20,
+  plan: 48,
+  engine: 76,
+  voice: 92,
+  ready: 100,
+};
+
+type WrapStep = "saving" | "scoring" | "writing" | "ready";
+
+const WRAP_ORDER: Record<WrapStep, number> = {
+  saving: 0,
+  scoring: 1,
+  writing: 2,
+  ready: 3,
+};
+
+const WRAP_PCT: Record<WrapStep, number> = {
+  saving: 26,
+  scoring: 62,
+  writing: 88,
+  ready: 100,
+};
+
+const WRAP_STEPS: Array<{ id: Exclude<WrapStep, "ready">; label: string }> = [
+  { id: "saving", label: "Saving your answers & transcript" },
+  { id: "scoring", label: "Scoring pace, pauses & eye contact" },
+  { id: "writing", label: "Writing your full debrief" },
+];
 
 interface BrowserMicDevice {
   deviceId: string;
@@ -223,7 +271,10 @@ export default function PracticeRoom() {
 
   const [bridgeStatus, setBridgeStatus] = useState<"checking" | "online" | "offline">("checking");
   const [starting, setStarting] = useState(false);
+  const [prepStep, setPrepStep] = useState<PrepStep | null>(null);
+  const [prepTipIndex, setPrepTipIndex] = useState(0);
   const [finishing, setFinishing] = useState(false);
+  const [wrapStep, setWrapStep] = useState<WrapStep | null>(null);
   const [startError, setStartError] = useState<string | null>(null);
 
   const [questions, setQuestions] = useState<string[]>(fallbackQuestions);
@@ -246,10 +297,12 @@ export default function PracticeRoom() {
   const [speechCaption, setSpeechCaption] = useState<SpeechProgress | null>(null);
 
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const mountedRef = useRef(true);
   const liveNotesBodyRef = useRef<HTMLDivElement | null>(null);
   const phaseRef = useRef<PracticePhase>("setup");
   const sessionIdRef = useRef(sessionId);
   const voiceIdRef = useRef(voiceId);
+  const questionsRef = useRef<string[]>(questions);
   const micRef = useRef<BrowserMicStreamer | null>(null);
   const playerRef = useRef<UnifiedSpeechPlayer | null>(null);
   const lastSpokenCueIdRef = useRef(0);
@@ -260,6 +313,7 @@ export default function PracticeRoom() {
   phaseRef.current = phase;
   sessionIdRef.current = sessionId;
   voiceIdRef.current = voiceId;
+  questionsRef.current = questions;
 
   const stopTimer = useCallback(() => {
     if (timerRef.current) {
@@ -323,6 +377,7 @@ export default function PracticeRoom() {
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     let sid = "local";
     try {
       const existing = window.sessionStorage.getItem(SESSION_STORAGE_KEY);
@@ -382,13 +437,18 @@ export default function PracticeRoom() {
     checkBridge();
 
     return () => {
+      mountedRef.current = false;
       stopTimer();
       player.stop();
       mic.stop();
       if (phaseRef.current === "live") {
         fetch("/api/video-coach/session-end", {
           method: "POST",
-          headers: { "X-Session-Id": sessionIdRef.current },
+          headers: {
+            "Content-Type": "application/json",
+            "X-Session-Id": sessionIdRef.current,
+          },
+          body: JSON.stringify({ discard: true }),
           keepalive: true,
         }).catch(() => {});
       }
@@ -479,12 +539,16 @@ export default function PracticeRoom() {
     (
       text: string,
       opts?: { force?: boolean; interrupt?: boolean; pipelineSentences?: boolean }
-    ) => {
-      if ((!interviewerVoice && !opts?.force) || !text.trim()) return;
-      playerRef.current?.speak(text, voiceIdRef.current, sessionIdRef.current, {
-        interrupt: opts?.interrupt ?? true,
-        pipelineSentences: opts?.pipelineSentences,
-      });
+    ): Promise<void> => {
+      if ((!interviewerVoice && !opts?.force) || !text.trim()) {
+        return Promise.resolve();
+      }
+      return (
+        playerRef.current?.speak(text, voiceIdRef.current, sessionIdRef.current, {
+          interrupt: opts?.interrupt ?? true,
+          pipelineSentences: opts?.pipelineSentences,
+        }) ?? Promise.resolve()
+      );
     },
     [interviewerVoice]
   );
@@ -579,6 +643,12 @@ export default function PracticeRoom() {
       micRef.current?.setListening(true);
       setTurnStage("answering");
       startTimer();
+      if (mode === "adaptive" && interviewerVoice && !followupFlag) {
+        const nextQ = questionsRef.current[idx + 1];
+        if (nextQ) {
+          playerRef.current?.prefetch(nextQ, voiceIdRef.current, sessionIdRef.current);
+        }
+      }
     },
     [mode, interviewerVoice, startTimer, stopTimer]
   );
@@ -587,6 +657,8 @@ export default function PracticeRoom() {
     if (starting) return;
     setStartError(null);
     setStarting(true);
+    setPrepStep("mic");
+    setPrepTipIndex((prev) => (prev + 1) % PREP_TIPS.length);
     setSummary(null);
     setAudioState(null);
     setDetailsOpen(false);
@@ -603,6 +675,10 @@ export default function PracticeRoom() {
           sessionId: sessionIdRef.current,
           onLevel: setMicLevel,
         });
+        if (!mountedRef.current) {
+          micRef.current?.stop();
+          return;
+        }
         refreshBrowserMics();
       } catch (err) {
         const msg = err instanceof Error ? err.message : "";
@@ -614,11 +690,13 @@ export default function PracticeRoom() {
         return;
       }
 
+      const needsPlan = !(retryQuestions && retryQuestions.length > 0) && mode === "adaptive";
       let plannedQuestions = fallbackQuestions;
       if (retryQuestions && retryQuestions.length > 0) {
         plannedQuestions = retryQuestions;
         recordAskedQuestions(plannedQuestions, role);
-      } else if (mode === "adaptive") {
+      } else if (needsPlan) {
+        setPrepStep("plan");
         const planRes = await fetch("/api/video-coach/interview-plan", {
           method: "POST",
           headers: {
@@ -634,6 +712,10 @@ export default function PracticeRoom() {
             avoid_questions: getRecentAskedQuestions(),
           }),
         });
+        if (!mountedRef.current) {
+          micRef.current?.stop();
+          return;
+        }
         const planData = await planRes.json();
         if (planData?.offline) {
           micRef.current?.stop();
@@ -647,6 +729,19 @@ export default function PracticeRoom() {
         recordAskedQuestions(plannedQuestions, role);
       }
 
+      const firstQ =
+        mode === "free"
+          ? role.trim()
+            ? `Walk me through your experience or pitch for ${role.trim()}.`
+            : "Speak freely as if answering an interviewer — share your background or a recent project."
+          : plannedQuestions[0];
+
+      const q1PrefetchPromise =
+        mode === "adaptive" && interviewerVoice && firstQ && voiceIdRef.current !== "device"
+          ? (playerRef.current?.prefetch(firstQ, voiceIdRef.current, sessionIdRef.current) ?? null)
+          : null;
+
+      setPrepStep("engine");
       const startRes = await fetch("/api/video-coach/session-start", {
         method: "POST",
         headers: {
@@ -671,6 +766,19 @@ export default function PracticeRoom() {
           observing: true,
         }),
       });
+      if (!mountedRef.current) {
+        micRef.current?.stop();
+        fetch("/api/video-coach/session-end", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Session-Id": sessionIdRef.current,
+          },
+          body: JSON.stringify({ discard: true }),
+          keepalive: true,
+        }).catch(() => {});
+        return;
+      }
       const startData = await startRes.json();
       if (startData?.offline) {
         micRef.current?.stop();
@@ -684,23 +792,56 @@ export default function PracticeRoom() {
         return;
       }
 
+      if (q1PrefetchPromise) {
+        setPrepStep("voice");
+        await Promise.race([
+          q1PrefetchPromise,
+          new Promise<void>((resolve) => setTimeout(resolve, 8000)),
+        ]);
+        if (!mountedRef.current) {
+          micRef.current?.stop();
+          fetch("/api/video-coach/session-end", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Session-Id": sessionIdRef.current,
+            },
+            body: JSON.stringify({ discard: true }),
+            keepalive: true,
+          }).catch(() => {});
+          return;
+        }
+      }
+
+      setPrepStep("ready");
+      await new Promise<void>((resolve) => setTimeout(resolve, 220));
+      if (!mountedRef.current) {
+        micRef.current?.stop();
+        fetch("/api/video-coach/session-end", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Session-Id": sessionIdRef.current,
+          },
+          body: JSON.stringify({ discard: true }),
+          keepalive: true,
+        }).catch(() => {});
+        return;
+      }
+
       setQuestions(plannedQuestions);
       setQIndex(0);
       setFollowupIndex(0);
       phaseRef.current = "live";
       setPhase("live");
-      const firstQ =
-        mode === "free"
-          ? role.trim()
-            ? `Walk me through your experience or pitch for ${role.trim()}.`
-            : "Speak freely as if answering an interviewer — share your background or a recent project."
-          : plannedQuestions[0];
+      setPrepStep(null);
       // Not awaited: the first question is spoken while the room is already live.
       void beginTurn(firstQ, false, 0, 0);
     } catch {
       micRef.current?.stop();
       setStartError("Could not start the interview right now.");
     } finally {
+      setPrepStep(null);
       setStarting(false);
     }
   };
@@ -732,8 +873,15 @@ export default function PracticeRoom() {
         setTurnFeedback(data.feedback);
         setTurnDelivery(data.delivery || null);
         setTurnStage("feedback");
+        const followupQ = data.feedback.followup_question;
         if (interviewerVoice && data.feedback.spoken_response) {
-          speakPrompt(data.feedback.spoken_response, { pipelineSentences: true });
+          void speakPrompt(data.feedback.spoken_response).then(() => {
+            if (mountedRef.current && followupQ) {
+              void playerRef.current?.prefetch(followupQ, voiceIdRef.current, sessionIdRef.current);
+            }
+          });
+        } else if (interviewerVoice && followupQ) {
+          void playerRef.current?.prefetch(followupQ, voiceIdRef.current, sessionIdRef.current);
         }
         return;
       }
@@ -749,55 +897,113 @@ export default function PracticeRoom() {
     setTurnStage("feedback");
   };
 
-  const finishAndDebrief = useCallback(async () => {
-    if (finishing || phaseRef.current !== "live") return;
-    turnTokenRef.current += 1;
-    stopTimer();
-    playerRef.current?.stop();
-    micRef.current?.stop();
-    setFinishing(true);
-    try {
-      const res = await fetch("/api/video-coach/session-end", {
-        method: "POST",
-        headers: { "X-Session-Id": sessionIdRef.current },
-      });
-      const data = await res.json();
-      if (data?.ok) {
-        const nextSummary: SessionSummary = {
-          debrief: data.debrief ? { ...data.debrief, session_mode: data.debrief.session_mode ?? mode } : null,
-          audio: data.audio ?? null,
-          review: data.review ?? null,
-        };
-        setSummary(nextSummary);
-
-        const entry: SavedDebrief = {
-          id: `${Date.now()}`,
-          createdAt: new Date().toISOString(),
-          role: role.trim() || (mode === "free" ? "Free practice" : "Practice interview"),
-          summary: nextSummary,
-        };
-        setSavedDebriefs((prev) => {
-          const updated = [entry, ...prev].slice(0, MAX_SAVED_DEBRIEFS);
-          persistHistory(updated);
-          return updated;
+  const finishSession = useCallback(
+    async (opts?: { stayOnReview?: boolean }) => {
+      const stayOnReview = opts?.stayOnReview ?? true;
+      if (finishing || phaseRef.current !== "live") return;
+      turnTokenRef.current += 1;
+      stopTimer();
+      playerRef.current?.stop();
+      micRef.current?.stop();
+      setFinishing(true);
+      setWrapStep("saving");
+      const tScore = setTimeout(() => {
+        if (mountedRef.current) setWrapStep("scoring");
+      }, 900);
+      const tWrite = setTimeout(() => {
+        if (mountedRef.current) setWrapStep("writing");
+      }, 2200);
+      try {
+        const res = await fetch("/api/video-coach/session-end", {
+          method: "POST",
+          headers: { "X-Session-Id": sessionIdRef.current },
         });
-        setActiveSavedId(entry.id);
+        const data = await res.json();
+        clearTimeout(tScore);
+        clearTimeout(tWrite);
+        if (data?.ok) {
+          const nextSummary: SessionSummary = {
+            debrief: data.debrief ? { ...data.debrief, session_mode: data.debrief.session_mode ?? mode } : null,
+            audio: data.audio ?? null,
+            review: data.review ?? null,
+          };
+          setSummary(nextSummary);
+
+          const entry: SavedDebrief = {
+            id: `${Date.now()}`,
+            createdAt: new Date().toISOString(),
+            role: role.trim() || (mode === "free" ? "Free practice" : "Practice interview"),
+            summary: nextSummary,
+          };
+          setSavedDebriefs((prev) => {
+            const updated = [entry, ...prev].slice(0, MAX_SAVED_DEBRIEFS);
+            persistHistory(updated);
+            return updated;
+          });
+          setActiveSavedId(entry.id);
+        }
+        if (stayOnReview && mountedRef.current) {
+          setWrapStep("ready");
+          await new Promise<void>((resolve) => setTimeout(resolve, 220));
+        }
+      } catch {
+        // Transition cleanly even if bridge stops responding.
+      } finally {
+        clearTimeout(tScore);
+        clearTimeout(tWrite);
+        setWrapStep(null);
+        setFinishing(false);
+        if (stayOnReview) {
+          phaseRef.current = "review";
+          setPhase("review");
+        } else {
+          phaseRef.current = "setup";
+          setPhase("setup");
+        }
       }
-    } catch {
-      // Transition cleanly even if bridge stops responding.
-    } finally {
-      setFinishing(false);
-      setPhase("review");
-    }
-  }, [finishing, mode, role, stopTimer]);
+    },
+    [finishing, mode, role, stopTimer]
+  );
+
+  const finishAndDebrief = useCallback(() => {
+    void finishSession({ stayOnReview: true });
+  }, [finishSession]);
 
   useEffect(() => {
     const onEnd = () => {
       finishAndDebrief();
     };
+    const onExitReq = async (ev: Event) => {
+      const detail = (ev as CustomEvent<RoomExitRequestDetail>).detail;
+      if (!detail) return;
+      if (detail.action === "save") {
+        await finishSession({ stayOnReview: false });
+        detail.onDone();
+        return;
+      }
+      turnTokenRef.current += 1;
+      stopTimer();
+      playerRef.current?.stop();
+      micRef.current?.stop();
+      phaseRef.current = "setup";
+      setPhase("setup");
+      await fetch("/api/video-coach/session-end", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Session-Id": sessionIdRef.current,
+        },
+        body: JSON.stringify({ discard: true }),
+      }).catch(() => {});
+      detail.onDone();
+    };
     window.addEventListener("unpause:end-session", onEnd);
-    return () => window.removeEventListener("unpause:end-session", onEnd);
-  }, [finishAndDebrief]);
+    window.addEventListener(ROOM_EXIT_REQUEST_EVENT, onExitReq);
+    return () => {
+      window.removeEventListener("unpause:end-session", onEnd);
+      window.removeEventListener(ROOM_EXIT_REQUEST_EVENT, onExitReq);
+    };
+  }, [finishAndDebrief, finishSession, stopTimer]);
 
   const resetRoom = () => {
     turnTokenRef.current += 1;
@@ -814,6 +1020,8 @@ export default function PracticeRoom() {
     setSummary(null);
     setActiveSavedId(null);
     setStartError(null);
+    setPrepStep(null);
+    setWrapStep(null);
     setDetailsOpen(false);
     setSpeechCaption(null);
     setRetryQuestions(null);
@@ -855,6 +1063,48 @@ export default function PracticeRoom() {
   const voiceLabel = voicePresets.find((v) => v.id === voiceId)?.label ?? "";
   const interviewerName =
     voiceId === "device" || !voiceLabel ? "Your interviewer" : voiceLabel.split("·")[0].trim();
+
+  const waitingForVoice =
+    turnStage === "asking" &&
+    interviewerVoice &&
+    (speechCaption === null || speechCaption.phase === "loading");
+
+  const visiblePrepSteps: Array<{ id: Exclude<PrepStep, "ready">; label: string }> = [
+    { id: "mic", label: "Checking microphone" },
+    ...(mode === "adaptive" && !(retryQuestions && retryQuestions.length > 0)
+      ? [{ id: "plan" as const, label: "Tailoring your questions" }]
+      : []),
+    { id: "engine", label: "Starting speech & presence coach" },
+    ...(mode === "adaptive" && interviewerVoice && voiceId !== "device"
+      ? [{ id: "voice" as const, label: `Bringing ${interviewerName} into the room` }]
+      : []),
+  ];
+
+  const prepPct = prepStep ? PREP_PCT[prepStep] : 0;
+  const prepSublabel =
+    prepStep === "mic"
+      ? "Checking your microphone…"
+      : prepStep === "plan"
+        ? "Tailoring questions for your interview…"
+        : prepStep === "engine"
+          ? "Starting speech & presence analysis…"
+          : prepStep === "voice"
+            ? `Bringing ${interviewerName} into the room…`
+            : prepStep === "ready"
+              ? "Entering your interview room…"
+              : "";
+
+  const wrapPct = wrapStep ? WRAP_PCT[wrapStep] : 0;
+  const wrapSublabel =
+    wrapStep === "saving"
+      ? "Saving your answers & transcript…"
+      : wrapStep === "scoring"
+        ? "Scoring pace, pauses & eye contact…"
+        : wrapStep === "writing"
+          ? "Writing your full debrief…"
+          : wrapStep === "ready"
+            ? "Opening your debrief…"
+            : "";
 
   const activeSavedEntry = savedDebriefs.find((d) => d.id === activeSavedId);
 
@@ -935,8 +1185,63 @@ export default function PracticeRoom() {
           })}
         </ol>
 
-        {phase === "setup" && (
-          <div className="room-stage room-stage-plain">
+        {phase === "setup" &&
+          (starting && prepStep !== null ? (
+            <div className="room-stage room-stage-plain room-prep" role="status" aria-live="polite">
+              <p className="room-prep-eyebrow">Preparing your session</p>
+              <h1 className="room-h1">
+                Setting up your <em>room</em>.
+              </h1>
+              <p className="lede">{prepSublabel}</p>
+
+              <div className="room-prep-bar-wrap">
+                <div
+                  className="room-prep-bar"
+                  role="progressbar"
+                  aria-valuenow={prepPct}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                >
+                  <div className="room-prep-fill" style={{ width: `${prepPct}%` }} />
+                </div>
+                <span className="room-prep-pct">{prepPct}%</span>
+              </div>
+
+              <ol className="room-prep-steps">
+                {visiblePrepSteps.map((step) => {
+                  const rank = PREP_ORDER[step.id];
+                  const activeRank = PREP_ORDER[prepStep];
+                  const state = rank < activeRank ? "done" : rank === activeRank ? "active" : "pending";
+                  return (
+                    <li key={step.id} className={`room-prep-step is-${state}`}>
+                      <span className="room-prep-icon" aria-hidden="true">
+                        {state === "done" ? (
+                          <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
+                            <path
+                              d="M2.2 6.3 4.8 8.9 9.8 3.3"
+                              stroke="currentColor"
+                              strokeWidth="1.7"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            />
+                          </svg>
+                        ) : (
+                          <span className="room-prep-dot" />
+                        )}
+                      </span>
+                      <span>{step.label}</span>
+                    </li>
+                  );
+                })}
+              </ol>
+
+              <div className="room-prep-tip">
+                <span className="room-prep-tip-label">Quick tip</span>
+                <p>{PREP_TIPS[prepTipIndex]}</p>
+              </div>
+            </div>
+          ) : (
+            <div className="room-stage room-stage-plain">
             <h1 className="room-h1">
               Your <em>interview</em> room.
             </h1>
@@ -1238,10 +1543,60 @@ export default function PracticeRoom() {
               </p>
             )}
           </div>
-        )}
+          ))}
 
-        {phase === "live" && (
-          <div className="room-stage room-stage-plain">
+        {phase === "live" &&
+          (finishing && wrapStep !== null ? (
+            <div className="room-stage room-stage-plain room-prep" role="status" aria-live="polite">
+              <p className="room-prep-eyebrow">Wrapping up</p>
+              <h1 className="room-h1">
+                Building your <em>debrief</em>.
+              </h1>
+              <p className="lede">{wrapSublabel}</p>
+
+              <div className="room-prep-bar-wrap">
+                <div
+                  className="room-prep-bar"
+                  role="progressbar"
+                  aria-valuenow={wrapPct}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                >
+                  <div className="room-prep-fill" style={{ width: `${wrapPct}%` }} />
+                </div>
+                <span className="room-prep-pct">{wrapPct}%</span>
+              </div>
+
+              <ol className="room-prep-steps">
+                {WRAP_STEPS.map((step) => {
+                  const rank = WRAP_ORDER[step.id];
+                  const activeRank = WRAP_ORDER[wrapStep];
+                  const state = rank < activeRank ? "done" : rank === activeRank ? "active" : "pending";
+                  return (
+                    <li key={step.id} className={`room-prep-step is-${state}`}>
+                      <span className="room-prep-icon" aria-hidden="true">
+                        {state === "done" ? (
+                          <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
+                            <path
+                              d="M2.2 6.3 4.8 8.9 9.8 3.3"
+                              stroke="currentColor"
+                              strokeWidth="1.7"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            />
+                          </svg>
+                        ) : (
+                          <span className="room-prep-dot" />
+                        )}
+                      </span>
+                      <span>{step.label}</span>
+                    </li>
+                  );
+                })}
+              </ol>
+            </div>
+          ) : (
+            <div className="room-stage room-stage-plain">
             <div className="st-turn-bar">
               <span className="room-clock">
                 {mode === "free"
@@ -1297,15 +1652,37 @@ export default function PracticeRoom() {
               </div>
             </div>
 
-            <p className="room-question" style={{ marginTop: 18, marginBottom: 14 }}>
-              {activeQuestion}
-            </p>
+            <div className="room-question-slot">
+              {waitingForVoice ? (
+                <div className="room-q-preparing" role="status" aria-live="polite">
+                  <div className="room-q-preparing-head">
+                    <span className="room-q-wave" aria-hidden="true">
+                      <i />
+                      <i />
+                      <i />
+                    </span>
+                    <span>{interviewerName} is about to ask…</span>
+                  </div>
+                  <div className="room-q-skel room-q-skel-1" aria-hidden="true" />
+                  <div className="room-q-skel room-q-skel-2" aria-hidden="true" />
+                </div>
+              ) : (
+                <p
+                  key={`${qIndex}-${followupIndex}-${activeQuestion}`}
+                  className="room-question room-question-reveal"
+                >
+                  {activeQuestion}
+                </p>
+              )}
+            </div>
 
             {turnStage === "asking" && (
               <>
                 <p className="st-listening-line st-turn-cue st-turn-cue-wait">
                   <span className="st-turn-dot" aria-hidden="true" />
-                  Interviewer is asking — your mic opens when they finish.
+                  {speechCaption?.phase === "loading"
+                    ? "Preparing interviewer voice…"
+                    : "Interviewer is asking — your mic opens when they finish."}
                 </p>
                 <div className="button-row">
                   <button
@@ -1356,10 +1733,19 @@ export default function PracticeRoom() {
             )}
 
             {turnStage === "evaluating" && (
-              <div className="st-feedback-card">
-                <p className="lede" style={{ fontSize: 16 }}>
-                  Reviewing your answer…
-                </p>
+              <div className="st-feedback-card" role="status" aria-live="polite">
+                <div className="room-q-preparing">
+                  <div className="room-q-preparing-head">
+                    <span className="room-q-wave" aria-hidden="true">
+                      <i />
+                      <i />
+                      <i />
+                    </span>
+                    <span>Reviewing your answer…</span>
+                  </div>
+                  <div className="room-q-skel room-q-skel-1" aria-hidden="true" />
+                  <div className="room-q-skel room-q-skel-2" aria-hidden="true" />
+                </div>
               </div>
             )}
 
@@ -1531,7 +1917,6 @@ export default function PracticeRoom() {
                           ? playerRef.current?.stop()
                           : speakPrompt(turnFeedback.spoken_response || "", {
                               force: true,
-                              pipelineSentences: true,
                             })
                       }
                     >
@@ -1556,7 +1941,7 @@ export default function PracticeRoom() {
               </div>
             )}
           </div>
-        )}
+          ))}
 
         {phase === "review" && (
           <div className="room-stage room-stage-plain">

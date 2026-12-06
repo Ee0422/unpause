@@ -469,6 +469,7 @@ def generate_interview_plan(
         "- Keep real interview depth (trade-offs, debugging, hard choices, ownership, and measurable outcomes) — never trivial or overly simple.\n"
         "- Frame questions open to the candidate's own real projects or experience rather than quizzing one narrow concept or textbook comparison "
         "(only reference specific tech/terms if they appear in the role/notes or are standard for that role).\n"
+        "- If the role is broad (e.g., electrical engineering, software engineering, business) and no notes specify a niche, keep questions open to any subfield rather than assuming one specialty (such as PCB layout or web microservices).\n"
         'Return JSON: {"questions": ["..."]}'
     )
     parsed = _call_gemini_json(
@@ -962,10 +963,11 @@ SHARED_COACHING_GUARDRAILS = (
     "1. Write in plain, direct everyday words — never stiff corporate jargon like \"obscures context\", "
     "\"detracts from authority\", \"lacked clarity\", or \"lack of rehearsal\".\n"
     "2. The transcript comes from live speech recognition and often has phonetic typos "
-    "(e.g., 'hash bridge' = 'H-bridge', 'circuit feel' = 'circuit failed', 'landing' = 'naming'). "
+    "(e.g., 'cash' = 'cache', 'landing' = 'naming', or misheard domain acronyms). "
     "Silently read the intended meaning; NEVER quote, complain about, or penalize speech-to-text typos.\n"
-    "3. NEVER invent companies, tools, technical terms (e.g., don't invent 'GPIO', 'multimeter', etc.), "
-    "or numbers the candidate never said — use [specific detail] or [your number] instead.\n"
+    "3. NEVER invent companies, tools, technical terms, subfields, or numbers the candidate never said "
+    "(e.g., never assume a broad role like electrical engineering means PCB/circuit design unless they brought it up) — "
+    "stay strictly inside what they actually talked about and use [specific detail] or [your number] instead.\n"
     "4. No praise. No generic filler advice like \"be more specific\", \"practice more\", or \"maintain composure\".\n"
 )
 
@@ -1113,9 +1115,7 @@ def evaluate_answer_fast(
         "Find the 1-2 most important CONTENT problems (not answering the question, no clear result, vague claim, "
         "no personal role, rambling order). Delivery (fillers, pace, pauses) is measured separately; do not list it.\n"
         + LIVE_ISSUE_RULES
-        + "The transcript comes from live speech recognition; silently interpret obvious phonetic slips "
-        "(for example, 'age bridge' in hardware means 'H-bridge') and never quote or penalize them.\n"
-        f"{followup_rule}\n"
+        + f"{followup_rule}\n"
         "Return JSON with exact keys:\n"
         '{"headline": "4-7 word verdict naming the main problem", '
         '"issues": [{"quote": "...", "problem": "...", "problem_points": ["..."], "solution_points": ["..."]}], '

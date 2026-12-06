@@ -1103,11 +1103,17 @@ class CoachSession:
         with self._lock:
             voice_on = self.interviewer_voice
             vid = self.voice_id
-        if voice_on and fb.get("spoken_response"):
-            self.tts_engine.prewarm_texts(
-                split_tts_sentences(str(fb["spoken_response"])),
-                voice_id=vid,
-            )
+        if voice_on:
+            warm_lines = [
+                line
+                for line in (
+                    str(fb.get("spoken_response") or "").strip(),
+                    str(fb.get("followup_question") or "").strip(),
+                )
+                if line
+            ]
+            if warm_lines:
+                self.tts_engine.prewarm_texts(warm_lines, voice_id=vid)
         return {
             "ok": True,
             "answer_text": audio_slice["answer_text"],
@@ -1287,6 +1293,28 @@ class CoachSession:
             "report": report,
             "saved_files": sorted(set(saved_files)),
         }
+
+    def discard_session(self) -> dict[str, Any]:
+        """Stop audio, video, and voice immediately without running LLM debrief."""
+        try:
+            self.audio.stop(export_transcript=False)
+        except Exception:
+            pass
+        with self._lock:
+            self._stop_voice()
+            self.active = False
+            self.audio_active = False
+            self.calibrating = False
+            self.observing = False
+            self._suppress_frame_autostart = True
+            self.active_turn = None
+            self.turns = []
+            self.pending_events = []
+        try:
+            self._cleanup_session_out_dir()
+        except Exception:
+            pass
+        return {"ok": True, "discarded": True}
 
     def shutdown(self) -> None:
         try:
@@ -1707,8 +1735,20 @@ def create_app(
         return _json_response(_session_for(request).set_modes(body))
 
     @app.post("/session/end")
-    def session_end(request: Request) -> Response:
-        return _json_response(_session_for(request).end_session())
+    async def session_end(request: Request) -> Response:
+        discard = False
+        raw = await _read_raw_body(request)
+        if raw:
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+                if isinstance(parsed, dict) and parsed.get("discard"):
+                    discard = True
+            except Exception:
+                pass
+        sess = _session_for(request)
+        if discard:
+            return _json_response(sess.discard_session())
+        return _json_response(await asyncio.to_thread(sess.end_session))
 
     @app.exception_handler(_PayloadTooLargeError)
     async def _payload_too_large(_request: Request, _exc: _PayloadTooLargeError) -> Response:

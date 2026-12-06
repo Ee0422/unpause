@@ -140,12 +140,15 @@ h3 {
   align-items: center;
   justify-content: center;
   gap: 10px;
-  height: 50px;
-  padding: 0 28px;
+  min-height: 50px;
+  padding: 12px 26px;
   border-radius: 999px;
   border: 1px solid transparent;
   font-weight: 600;
   font-size: 16px;
+  line-height: 1.25;
+  text-align: center;
+  flex-shrink: 0;
   position: relative;
   overflow: hidden;
   transition: background var(--t-med) var(--ease), border-color var(--t-med) var(--ease),
@@ -4431,7 +4434,314 @@ main {
   font-weight: 600;
 }
 
+/* ---------- Pre-interview loading screen & synced question reveal ---------- */
+
+@keyframes roomPrepIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes roomQuestionIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes roomPrepPulse {
+  0%,
+  100% {
+    transform: scale(1);
+    box-shadow: 0 0 0 0 rgba(180, 85, 43, 0.32);
+  }
+  50% {
+    transform: scale(1.12);
+    box-shadow: 0 0 0 6px rgba(180, 85, 43, 0);
+  }
+}
+
+@keyframes roomWaveBar {
+  0%,
+  100% {
+    transform: scaleY(0.45);
+    opacity: 0.55;
+  }
+  50% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+@keyframes roomSkelShimmer {
+  0% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+.room-prep {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  animation: roomPrepIn 260ms var(--ease) both;
+}
+
+.room-prep-eyebrow {
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--teal);
+  margin: 0;
+}
+
+.room-prep .room-h1 {
+  margin: 0;
+}
+
+.room-prep .lede {
+  margin: 0;
+}
+
+.room-prep-bar-wrap {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 6px;
+}
+
+.room-prep-bar {
+  flex: 1;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--hairline);
+  overflow: hidden;
+}
+
+.room-prep-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--teal), var(--clay));
+  transition: width 420ms var(--ease);
+}
+
+.room-prep-pct {
+  font-size: 12.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  min-width: 34px;
+  text-align: right;
+}
+
+.room-prep-steps {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  background: var(--paper-3);
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-card);
+}
+
+.room-prep-step {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  font-size: 14px;
+  line-height: 1.35;
+  color: var(--muted);
+  transition: color var(--t-fast) var(--ease), opacity var(--t-fast) var(--ease);
+}
+
+.room-prep-icon {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  border: 1px solid var(--hairline-strong);
+  background: var(--paper);
+}
+
+.room-prep-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: transparent;
+}
+
+.room-prep-step.is-done {
+  color: var(--ink);
+}
+
+.room-prep-step.is-done .room-prep-icon {
+  background: rgba(47, 111, 107, 0.12);
+  border-color: var(--teal);
+  color: var(--teal);
+}
+
+.room-prep-step.is-active {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.room-prep-step.is-active .room-prep-icon {
+  border-color: var(--clay);
+  background: rgba(180, 85, 43, 0.12);
+}
+
+.room-prep-step.is-active .room-prep-dot {
+  background: var(--clay);
+  animation: roomPrepPulse 1.4s ease-in-out infinite;
+}
+
+.room-prep-step.is-pending {
+  opacity: 0.58;
+}
+
+.room-prep-tip {
+  margin-top: 4px;
+  padding: 12px 14px;
+  background: var(--paper-2);
+  border-left: 2px solid var(--clay);
+  border-radius: 0 var(--r-small) var(--r-small) 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.room-prep-tip-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--clay-dark);
+}
+
+.room-prep-tip p {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: var(--ink);
+}
+
+.room-question-slot {
+  min-height: 92px;
+  margin-top: 18px;
+  margin-bottom: 14px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.room-question-slot .room-question {
+  margin: 0;
+}
+
+.room-question-reveal {
+  animation: roomQuestionIn 360ms var(--ease) both;
+}
+
+.room-q-preparing {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.room-q-preparing-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.room-q-wave {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 16px;
+}
+
+.room-q-wave i {
+  display: block;
+  width: 3px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--clay);
+  transform-origin: center;
+  animation: roomWaveBar 1.1s ease-in-out infinite;
+}
+
+.room-q-wave i:nth-child(2) {
+  animation-delay: 160ms;
+}
+
+.room-q-wave i:nth-child(3) {
+  animation-delay: 320ms;
+}
+
+.room-q-skel {
+  height: 18px;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    var(--paper-2) 25%,
+    var(--paper-3) 50%,
+    var(--paper-2) 75%
+  );
+  background-size: 220% 100%;
+  animation: roomSkelShimmer 1.6s ease-in-out infinite;
+}
+
+.room-q-skel-1 {
+  width: 88%;
+}
+
+.room-q-skel-2 {
+  width: 62%;
+}
+
 @media (max-width: 760px) {
+  .dash-head-row {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 14px;
+  }
+
+  .dash-head-row .btn,
+  .dash-start .btn {
+    width: 100%;
+  }
+
+  .qb-search {
+    max-width: none;
+    width: 100%;
+  }
+
+  .qb-select-bar,
+  .qb-select-actions {
+    flex-wrap: wrap;
+  }
+
   .qb-add-grid,
   .mg-grid {
     grid-template-columns: 1fr;
@@ -4444,5 +4754,13 @@ main {
   .qb-actions {
     width: 100%;
     justify-content: flex-end;
+  }
+
+  .room-prep-steps {
+    padding: 14px;
+  }
+
+  .room-question-slot {
+    min-height: 78px;
   }
 }

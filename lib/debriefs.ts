@@ -118,6 +118,14 @@ export const MAX_SAVED_DEBRIEFS = 10;
 /** Fired on window by the practice room whenever its phase changes. */
 export const ROOM_PHASE_EVENT = "unpause:room-phase";
 
+/** Dispatched by sidebar navigation when leaving an active interview. */
+export const ROOM_EXIT_REQUEST_EVENT = "unpause:room-exit-request";
+
+export interface RoomExitRequestDetail {
+  action: "save" | "discard";
+  onDone: () => void;
+}
+
 export function loadHistory(): SavedDebrief[] {
   if (typeof window === "undefined") return [];
   try {

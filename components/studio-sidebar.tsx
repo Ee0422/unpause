@@ -1,11 +1,16 @@
 "use client";
 
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState, type MouseEvent, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { Wordmark } from "@/components/chrome";
 import MetricsGuideModal from "@/components/metrics-guide-modal";
-import { ROOM_PHASE_EVENT } from "@/lib/debriefs";
+import {
+  ROOM_EXIT_REQUEST_EVENT,
+  ROOM_PHASE_EVENT,
+  type RoomExitRequestDetail,
+} from "@/lib/debriefs";
 import { OPEN_METRICS_GUIDE_EVENT } from "@/lib/metrics-guide";
 
 const icon = (d: ReactNode) => (
@@ -67,10 +72,13 @@ const COLLAPSED_STORAGE_KEY = "unpause_sidebar_collapsed";
 
 export default function StudioSidebar() {
   const pathname = usePathname();
+  const router = useRouter();
   const [roomLive, setRoomLive] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
   const [guideMetric, setGuideMetric] = useState<string | null>(null);
+  const [pendingHref, setPendingHref] = useState<string | null>(null);
+  const [exitingMode, setExitingMode] = useState<"save" | "discard" | null>(null);
 
   useEffect(() => {
     try {
@@ -103,12 +111,44 @@ export default function StudioSidebar() {
     };
   }, []);
 
-  // Leaving mid-interview would drop the session without a debrief, so ask first.
+  // Leaving mid-interview offers a clean save-or-discard choice instead of dropping data silently.
   const guard = (href: string) => (e: MouseEvent) => {
     if (!roomLive || href === pathname) return;
-    if (!window.confirm("Leave the interview? It will end without saving a debrief. Use “End & debrief” to keep it.")) {
-      e.preventDefault();
-    }
+    e.preventDefault();
+    setPendingHref(href);
+  };
+
+  useEffect(() => {
+    if (!pendingHref || exitingMode) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setPendingHref(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [pendingHref, exitingMode]);
+
+  const handleConfirmExit = (action: "save" | "discard") => {
+    if (!pendingHref || exitingMode) return;
+    const targetHref = pendingHref;
+    setExitingMode(action);
+    let settled = false;
+    const finishNav = () => {
+      if (settled) return;
+      settled = true;
+      setExitingMode(null);
+      setPendingHref(null);
+      router.push(targetHref);
+    };
+    const fallbackTimer = setTimeout(finishNav, 15000);
+    const wrappedDone = () => {
+      clearTimeout(fallbackTimer);
+      finishNav();
+    };
+    window.dispatchEvent(
+      new CustomEvent<RoomExitRequestDetail>(ROOM_EXIT_REQUEST_EVENT, {
+        detail: { action, onDone: wrappedDone },
+      })
+    );
   };
 
   return (
@@ -205,6 +245,63 @@ export default function StudioSidebar() {
         highlightId={guideMetric}
         onClose={() => setGuideOpen(false)}
       />
+
+      {pendingHref !== null &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            className="mg-backdrop"
+            onClick={() => {
+              if (!exitingMode) setPendingHref(null);
+            }}
+          >
+            <div
+              className="mg-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="exit-room-title"
+              style={{ maxWidth: 440, padding: "24px 26px" }}
+              onClick={(ev) => ev.stopPropagation()}
+            >
+              <div className="mg-head" style={{ marginBottom: 12 }}>
+                <h2 id="exit-room-title" style={{ margin: 0, fontSize: 22 }}>
+                  Interview in progress
+                </h2>
+              </div>
+              <p className="lede" style={{ fontSize: 15.5, marginBottom: 22 }}>
+                Do you want to save your debrief to Past debriefs before leaving, or discard this
+                session?
+              </p>
+              <div className="button-row" style={{ flexWrap: "wrap", gap: 10 }}>
+                <button
+                  type="button"
+                  className="btn btn-solid"
+                  disabled={exitingMode !== null}
+                  onClick={() => handleConfirmExit("save")}
+                >
+                  {exitingMode === "save" ? "Saving debrief…" : "Save & leave"}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  disabled={exitingMode !== null}
+                  onClick={() => handleConfirmExit("discard")}
+                >
+                  {exitingMode === "discard" ? "Stopping…" : "Discard & leave"}
+                </button>
+                <button
+                  type="button"
+                  className="st-text-btn"
+                  disabled={exitingMode !== null}
+                  onClick={() => setPendingHref(null)}
+                >
+                  Stay in interview
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
     </aside>
   );
 }
