@@ -94,6 +94,7 @@ class WindowsSapiTTSBackend:
         self._is_speaking = False
         self._tts_errors = 0
         self._tts_timeouts = 0
+        self._last_error: str | None = None
         self._last_dispatch_ms = 0.0
         self._dispatch_times_ms: list[float] = []
         self._worker = threading.Thread(target=self._run_worker, daemon=True, name="unpause-sapi-tts")
@@ -106,6 +107,10 @@ class WindowsSapiTTSBackend:
     @property
     def tts_timeouts(self) -> int:
         return self._tts_timeouts
+
+    @property
+    def last_error(self) -> str | None:
+        return self._last_error
 
     @property
     def last_dispatch_ms(self) -> float:
@@ -234,6 +239,7 @@ class WindowsSapiTTSBackend:
                 self._ensure_process()
             except Exception as exc:
                 self._tts_errors += 1
+                self._last_error = str(exc)
                 logger.warning("WindowsSapiTTSBackend warmup failed: %s", exc)
                 self._kill_process()
 
@@ -285,13 +291,16 @@ class WindowsSapiTTSBackend:
                 done = out_q.get(timeout=self.subprocess_timeout_s)
                 if done != "DONE":
                     raise RuntimeError(f"SAPI5 worker exited or returned invalid DONE ack: {done!r}")
+                self._last_error = None
             except queue.Empty:
                 self._tts_timeouts += 1
                 self._tts_errors += 1
+                self._last_error = f"SAPI5 timed out after {self.subprocess_timeout_s:.1f}s"
                 logger.warning("WindowsSapiTTSBackend timed out after %.1fs; restarting worker", self.subprocess_timeout_s)
                 self._kill_process()
             except Exception as exc:
                 self._tts_errors += 1
+                self._last_error = str(exc)
                 logger.warning("WindowsSapiTTSBackend error: %s", exc)
                 self._kill_process()
             finally:

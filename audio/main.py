@@ -15,7 +15,7 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from audio.analyzer.metrics import RollingAnalyzer
 from audio.analyzer.scorer import AudioFeatureExporter, compute_session_score, write_audio_features_json
@@ -55,6 +55,10 @@ class AudioCoachPipeline:
         async_stt: bool = True,
         stt_queue_maxsize: int = 256,
         quiet: bool = False,
+        on_telemetry: Callable[[dict[str, Any]], None] | None = None,
+        on_coach_event: Callable[[dict[str, Any]], None] | None = None,
+        on_status: Callable[[dict[str, Any]], None] | None = None,
+        on_level: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.window_ms = int(window_ms)
         self.echo_gate = echo_gate if echo_gate is not None else HalfDuplexEchoGate(tail_guard_ms=400)
@@ -78,6 +82,10 @@ class AudioCoachPipeline:
 
         self.async_stt = bool(async_stt)
         self.quiet = bool(quiet)
+        self._on_telemetry = on_telemetry
+        self._on_coach_event = on_coach_event
+        self._on_status = on_status
+        self._on_level = on_level
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -183,6 +191,95 @@ class AudioCoachPipeline:
         if not self.quiet:
             print(msg, flush=True)
 
+    def _emit_telemetry(self, dm: DimensionMetrics, tw: Any, score: SessionScore) -> None:
+        if self._on_telemetry is None:
+            return
+        payload: dict[str, Any] = {
+            "t_ms": dm.t_ms,
+            "timestamp": _fmt_ts(dm.t_ms),
+            "wpm": round(float(dm.wpm), 1),
+            "articulation_wpm": round(float(dm.articulation_wpm), 1),
+            "fillers": int(tw.filler_count),
+            "fillers_per_min": round(float(dm.fillers_per_min), 1),
+            "repetitions": int(dm.repetition_count),
+            "longest_pause_ms": int(dm.longest_pause_ms),
+            "pitch_std_semitones": round(float(dm.pitch_std_semitones), 2),
+            "pitch_range_semitones": round(float(dm.pitch_range_p90_p10_semitones), 2),
+            "rms_drop_db": round(float(dm.rms_drop_db), 1),
+            "rms_mean_dbfs": round(float(dm.rms_mean_dbfs), 1),
+            "has_sufficient_speech": bool(dm.has_sufficient_speech),
+            "subscores": {
+                "fluency": round(float(score.fluency_score_0_100), 1),
+                "pace": round(float(score.pace_score_0_100), 1),
+                "steadiness": round(float(score.steadiness_score_0_100), 1),
+                "clarity": round(float(score.clarity_score_0_100), 1),
+            },
+            "overall_score": round(float(score.overall_score_0_100), 1),
+            "transcript": tw.text,
+            "tts_errors": int(getattr(self.tts, "tts_errors", 0)),
+            "last_tts_error": getattr(self.tts, "last_error", None),
+        }
+        try:
+            self._on_telemetry(payload)
+        except Exception as exc:
+            logger.warning("AudioCoachPipeline on_telemetry callback error: %s", exc)
+
+    def _emit_coach_event(self, delivered: FeedbackEvent) -> None:
+        if self._on_coach_event is None:
+            return
+        spoken_ms = delivered.spoken_at_ms if delivered.spoken_at_ms is not None else delivered.t_ms
+        payload: dict[str, Any] = {
+            "event_id": delivered.event_id,
+            "t_ms": int(spoken_ms),
+            "detected_at_ms": int(delivered.t_ms),
+            "timestamp": _fmt_ts(spoken_ms),
+            "dimension": delivered.dimension,
+            "reason": delivered.reason_code,
+            "reason_code": delivered.reason_code,
+            "severity": delivered.severity,
+            "message": delivered.cue_text,
+            "cue_text": delivered.cue_text,
+            "metric_name": delivered.trigger_metric_name,
+            "metric_value": round(float(delivered.trigger_metric_value), 2),
+            "threshold": round(float(delivered.threshold_value), 2),
+            "delivered_via_tts": bool(delivered.delivered_via_tts),
+        }
+        try:
+            self._on_coach_event(payload)
+        except Exception as exc:
+            logger.warning("AudioCoachPipeline on_coach_event callback error: %s", exc)
+
+    def _emit_status(self, state: str, t_ms: int, label: str) -> None:
+        if self._on_status is None:
+            return
+        payload: dict[str, Any] = {
+            "state": state,
+            "t_ms": int(t_ms),
+            "timestamp": _fmt_ts(t_ms),
+            "label": label,
+        }
+        try:
+            self._on_status(payload)
+        except Exception as exc:
+            logger.warning("AudioCoachPipeline on_status callback error: %s", exc)
+
+    def _emit_level(self, t_ms: int, feats: AcousticFeatures, is_muted: bool) -> None:
+        if self._on_level is None:
+            return
+        payload: dict[str, Any] = {
+            "t_ms": int(t_ms),
+            "rms_dbfs": round(float(feats.rms_dbfs), 1),
+            "is_speech": bool(feats.is_speech),
+            "speech_prob": round(float(feats.speech_prob), 2),
+            "is_muted": bool(is_muted),
+            "tts_errors": int(getattr(self.tts, "tts_errors", 0)),
+            "last_tts_error": getattr(self.tts, "last_error", None),
+        }
+        try:
+            self._on_level(payload)
+        except Exception as exc:
+            logger.warning("AudioCoachPipeline on_level callback error: %s", exc)
+
     def _handle_hop(
         self,
         t_ms: int,
@@ -221,6 +318,7 @@ class AudioCoachPipeline:
             f"PitchStd={dm.pitch_std_semitones:4.2f}st | RmsDrop={dm.rms_drop_db:4.1f}dB | "
             f"Score={score.overall_score_0_100:5.1f}"
         )
+        self._emit_telemetry(dm, tw, score)
         self._maybe_log_diagnostics()
 
     def _process_stt_item(self, frame: AudioFrame, feats: AcousticFeatures, mean_rms: float) -> None:
@@ -255,6 +353,7 @@ class AudioCoachPipeline:
             self._log(
                 f">>> [COACH @ {_fmt_ts(spoken_ms)}] [{delivered.dimension}] {delivered.cue_text}"
             )
+            self._emit_coach_event(delivered)
 
     def run(
         self,
@@ -287,6 +386,8 @@ class AudioCoachPipeline:
 
         t_wall_start = time.perf_counter()
         last_dsp_tick_ms = -250
+        last_level_ms = -150
+        last_muted_state: bool | None = None
         try:
             for frame in source.frames():
                 if self._stop_event.is_set():
@@ -297,6 +398,9 @@ class AudioCoachPipeline:
                 self._end_t_ms = frame.t_ms + frame.duration_ms
 
                 if self.echo_gate.is_mic_muted(frame.t_ms):
+                    if last_muted_state is not True:
+                        last_muted_state = True
+                        self._emit_status("tts_muted", frame.t_ms, "TTS Speaking — Mic Muted")
                     self._gated_frames += 1
                     gated_frame = AudioFrame(
                         frame_index=frame.frame_index,
@@ -309,6 +413,9 @@ class AudioCoachPipeline:
                     )
                     feats = self.extractor.process_frame(gated_frame)
                     self._last_feats = feats
+                    if (frame.t_ms - last_level_ms) >= 150:
+                        last_level_ms = frame.t_ms
+                        self._emit_level(frame.t_ms, feats, True)
                     with self._lock:
                         self._gated_tts_frames.append((frame.t_ms, frame.duration_ms))
                         prune_before = frame.t_ms - max(self.window_ms * 3, 30000)
@@ -323,8 +430,15 @@ class AudioCoachPipeline:
                         )
                     continue
 
+                if last_muted_state is not False:
+                    last_muted_state = False
+                    self._emit_status("listening", frame.t_ms, "Listening")
+
                 feats = self.extractor.process_frame(frame)
                 self._last_feats = feats
+                if (frame.t_ms - last_level_ms) >= 150:
+                    last_level_ms = frame.t_ms
+                    self._emit_level(frame.t_ms, feats, False)
 
                 if feats.is_speech:
                     self._voiced_rms_win.append((frame.t_ms, feats.rms_dbfs))
@@ -390,6 +504,8 @@ class AudioCoachPipeline:
                     if self._voiced_rms_win
                     else self._last_feats.rms_dbfs
                 )
+                flushed_dm: DimensionMetrics | None = None
+                flushed_score: SessionScore | None = None
                 with self._lock:
                     if not self._metrics_history or (self._end_t_ms - self._metrics_history[-1].t_ms) >= 500:
                         gated_ms = self._gated_ms_in_window(final_tw.window_start_ms, final_tw.window_end_ms)
@@ -408,9 +524,18 @@ class AudioCoachPipeline:
                             recent_pauses=self.extractor.pauses,
                             active_pause_ms=self._last_feats.active_pause_ms,
                         )
+                        flushed_dm = dm
+                        flushed_score = compute_session_score(
+                            t_ms=dm.t_ms,
+                            duration_ms=max(dm.t_ms, 1),
+                            metrics_history=self._metrics_history,
+                            alerts=self.policy.delivered_events,
+                        )
                     self.exporter.record_pauses(self.extractor.pauses)
                     self.exporter.record_transcript(final_tw)
                     flushed = self.policy.flush(t_ms=self._end_t_ms, tts=self.tts)
+                if flushed_dm is not None and flushed_score is not None:
+                    self._emit_telemetry(flushed_dm, final_tw, flushed_score)
                 self._deliver_if_ready(flushed)
 
             self.tts.stop()
