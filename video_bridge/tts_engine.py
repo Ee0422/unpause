@@ -93,16 +93,29 @@ VOICE_PRESETS: tuple[dict[str, Any], ...] = (
 
 _PRESETS_BY_ID: dict[str, dict[str, Any]] = {v["id"]: v for v in VOICE_PRESETS}
 
-MODEL_FILENAME = "kokoro-v1.0.fp16.onnx"
-VOICES_FILENAME = "voices-v1.0.bin"
-MODEL_URL = (
-    "https://github.com/thewh1teagle/kokoro-onnx/releases/download/"
-    "model-files-v1.1/kokoro-v1.0.fp16.onnx"
-)
-VOICES_URL = (
-    "https://github.com/thewh1teagle/kokoro-onnx/releases/download/"
-    "model-files-v1.1/voices-v1.0.bin"
-)
+_KOKORO_VARIANT = (os.getenv("UNPAUSE_KOKORO_VARIANT") or "fp16").strip().lower()
+if _KOKORO_VARIANT == "int8":
+    MODEL_FILENAME = "kokoro-v1.0.int8.onnx"
+    VOICES_FILENAME = "voices-v1.0.bin"
+    MODEL_URL = (
+        "https://github.com/thewh1teagle/kokoro-onnx/releases/download/"
+        "model-files-v1.0/kokoro-v1.0.int8.onnx"
+    )
+    VOICES_URL = (
+        "https://github.com/thewh1teagle/kokoro-onnx/releases/download/"
+        "model-files-v1.0/voices-v1.0.bin"
+    )
+else:
+    MODEL_FILENAME = "kokoro-v1.0.fp16.onnx"
+    VOICES_FILENAME = "voices-v1.0.bin"
+    MODEL_URL = (
+        "https://github.com/thewh1teagle/kokoro-onnx/releases/download/"
+        "model-files-v1.1/kokoro-v1.0.fp16.onnx"
+    )
+    VOICES_URL = (
+        "https://github.com/thewh1teagle/kokoro-onnx/releases/download/"
+        "model-files-v1.1/voices-v1.0.bin"
+    )
 
 
 def _default_cache_dir() -> Path:
@@ -292,7 +305,25 @@ class KokoroTTSEngine:
                     self._loading = False
                 return False
 
-            kokoro = Kokoro(str(self.model_path), str(self.voices_path))
+            kokoro = None
+            if hasattr(Kokoro, "from_session"):
+                try:
+                    import onnxruntime as ort
+
+                    sess_opts = ort.SessionOptions()
+                    sess_opts.enable_cpu_mem_arena = False
+                    sess_opts.enable_mem_pattern = True
+                    sess_opts.inter_op_num_threads = 1
+                    session = ort.InferenceSession(
+                        str(self.model_path),
+                        sess_options=sess_opts,
+                        providers=["CPUExecutionProvider"],
+                    )
+                    kokoro = Kokoro.from_session(session, str(self.voices_path))
+                except Exception:
+                    kokoro = None
+            if kokoro is None:
+                kokoro = Kokoro(str(self.model_path), str(self.voices_path))
             with self._init_lock:
                 self._kokoro = kokoro
                 self._loading = False

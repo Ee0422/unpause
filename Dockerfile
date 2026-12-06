@@ -5,6 +5,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     HOST=0.0.0.0 \
     PORT=8765 \
     UNPAUSE_WHISPER_MODEL=base.en \
+    UNPAUSE_KOKORO_VARIANT=fp16 \
+    UNPAUSE_SKIP_SERVER_MP=1 \
     UNPAUSE_MODEL_CACHE_DIR=/app/.cache/kokoro \
     HF_HOME=/app/.cache/hf
 

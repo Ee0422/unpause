@@ -462,8 +462,13 @@ def generate_interview_plan(
         f"{'; '.join(sampled_angles)}.\n"
         f"{avoid_block}\n"
         f"Generate exactly {count} realistic, natural spoken interview questions tailored to this role "
-        "(and specific projects/skills in the notes if provided). Keep each question concise (under 24 words), "
-        "conversational, practical, and non-cliché (never obscure trivia).\n"
+        "(and specific projects/skills in the notes if provided).\n"
+        "Question style rules:\n"
+        "- Keep each question concise (under 24 words), direct, and easy to understand on the first listen.\n"
+        "- Use clear, natural everyday spoken English — avoid stiff textbook wording or stacked buzzwords.\n"
+        "- Keep real interview depth (trade-offs, debugging, hard choices, ownership, and measurable outcomes) — never trivial or overly simple.\n"
+        "- Frame questions open to the candidate's own real projects or experience rather than quizzing one narrow concept or textbook comparison "
+        "(only reference specific tech/terms if they appear in the role/notes or are standard for that role).\n"
         'Return JSON: {"questions": ["..."]}'
     )
     parsed = _call_gemini_json(
@@ -1082,7 +1087,7 @@ def evaluate_answer_fast(
         )
     elif mode == "free":
         followup_rule = (
-            'Set "followup_question" to 1 sharp, natural spoken follow-up question (under 24 words) using a '
+            'Set "followup_question" to 1 sharp, natural spoken follow-up question (under 24 words) using clear, everyday spoken English (no dense jargon) and a '
             "depth-then-breadth strategy:\n"
             f"- Depth: Probe 1 level deeper into their MOST RECENT answer ONLY if it left a concrete gap, vague claim, "
             f"or missing outcome — NEVER exceed {FREE_PRACTICE_MAX_CONSECUTIVE_DEPTH} consecutive deep probes on the same sub-topic.\n"
@@ -1094,7 +1099,7 @@ def evaluate_answer_fast(
         )
     else:
         followup_rule = (
-            'Set "followup_question" to 1 sharp, natural follow-up question probing a specific claim, gap, or missing outcome in their exact answer (under 22 words). '
+            'Set "followup_question" to 1 sharp, natural follow-up question probing a specific claim, gap, or missing outcome in their exact answer (under 22 words), using clear, everyday spoken English (no dense jargon). '
             'For "spoken_response", write 1-2 short natural spoken sentences (max 30 words total, plain prose only) naming the #1 fix and what to say instead — '
             'do NOT include, ask, or repeat the follow-up question inside "spoken_response".'
         )

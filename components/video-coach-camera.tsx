@@ -173,6 +173,10 @@ export default function VideoCoachCamera({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const inFlightRef = useRef(false);
+  const onBridgeOfflineRef = useRef(onBridgeOffline);
+  onBridgeOfflineRef.current = onBridgeOffline;
+  const segmentLabelRef = useRef(segmentLabel);
+  segmentLabelRef.current = segmentLabel;
 
   const [camStatus, setCamStatus] = useState<"starting" | "ready" | "paused" | "error">("starting");
   const [camError, setCamError] = useState<string | null>(null);
@@ -320,7 +324,7 @@ export default function VideoCoachCamera({
           headers = {
             "Content-Type": "application/json",
             "X-Session-Id": sessionId,
-            "X-Coach-Segment": segmentLabel,
+            "X-Coach-Segment": segmentLabelRef.current,
             "X-Coach-Observing": "1",
           };
           body = JSON.stringify({ browser_mp: true, mp_result: mpResult });
@@ -330,7 +334,7 @@ export default function VideoCoachCamera({
           headers = {
             "Content-Type": "image/jpeg",
             "X-Session-Id": sessionId,
-            "X-Coach-Segment": segmentLabel,
+            "X-Coach-Segment": segmentLabelRef.current,
             "X-Coach-Observing": "1",
           };
           body = blob;
@@ -344,7 +348,7 @@ export default function VideoCoachCamera({
         const data: FrameResponse = await res.json();
         if (cancelled) return;
         if (data.offline) {
-          onBridgeOffline?.();
+          onBridgeOfflineRef.current?.();
           return;
         }
         if (data.ok) {
@@ -357,12 +361,13 @@ export default function VideoCoachCamera({
       }
     };
 
+    void tick();
     const id = setInterval(tick, 250);
     return () => {
       cancelled = true;
       clearInterval(id);
     };
-  }, [enabled, phase, segmentLabel, sessionId, camStatus, bridgeStatus, drawMirroredFrame, captureJpegBlob, onBridgeOffline]);
+  }, [enabled, phase, sessionId, camStatus, bridgeStatus, drawMirroredFrame, captureJpegBlob]);
 
   const runFramingCheck = useCallback(async () => {
     if (checkingPre || bridgeStatus !== "online" || camStatus !== "ready") return;

@@ -59,6 +59,21 @@ let state: BrowserMpState = "idle";
 let initPromise: Promise<boolean> | null = null;
 let lastVideoTsMs = 0;
 
+/** Temporarily suppresses MediaPipe WASM `INFO:` messages routed to console.error. */
+function pushMpInfoFilter(): () => void {
+  const orig = console.error;
+  console.error = (...args: unknown[]) => {
+    const first = args[0];
+    if (typeof first === "string" && first.startsWith("INFO:")) {
+      return;
+    }
+    orig.apply(console, args);
+  };
+  return () => {
+    console.error = orig;
+  };
+}
+
 /** Returns the current initialization state of the browser FaceLandmarker. */
 export function getBrowserFaceLandmarkerState(): BrowserMpState {
   return state;
@@ -79,17 +94,23 @@ export async function initBrowserFaceLandmarker(): Promise<boolean> {
       );
       const vision = await FilesetResolver.forVisionTasks(TASKS_VISION_WASM_URL);
 
-      const createWithDelegate = (delegate: "GPU" | "CPU") =>
-        MpFaceLandmarker.createFromOptions(vision, {
-          baseOptions: {
-            modelAssetPath: FACE_LANDMARKER_MODEL_URL,
-            delegate,
-          },
-          runningMode: "VIDEO",
-          numFaces: 1,
-          outputFaceBlendshapes: true,
-          outputFacialTransformationMatrixes: true,
-        });
+      const createWithDelegate = async (delegate: "GPU" | "CPU") => {
+        const restore = pushMpInfoFilter();
+        try {
+          return await MpFaceLandmarker.createFromOptions(vision, {
+            baseOptions: {
+              modelAssetPath: FACE_LANDMARKER_MODEL_URL,
+              delegate,
+            },
+            runningMode: "VIDEO",
+            numFaces: 1,
+            outputFaceBlendshapes: true,
+            outputFacialTransformationMatrixes: true,
+          });
+        } finally {
+          restore();
+        }
+      };
 
       try {
         landmarker = await createWithDelegate("GPU");
@@ -124,10 +145,13 @@ export function detectBrowserFaceSignals(
   lastVideoTsMs = nowMs > lastVideoTsMs ? nowMs : lastVideoTsMs + 1;
 
   let result;
+  const restore = pushMpInfoFilter();
   try {
     result = landmarker.detectForVideo(canvas, lastVideoTsMs);
   } catch {
     return null;
+  } finally {
+    restore();
   }
 
   const lms = result.faceLandmarks?.[0];

@@ -144,19 +144,36 @@ class SharedVideoModels:
         self.face_cascade = cv2.CascadeClassifier(
             os.path.join(os.path.dirname(cv2.__file__), "data", "haarcascade_frontalface_alt2.xml")
         )
-        self.outfit = OutfitAnalyzer()
+        self._outfit_lock = threading.Lock()
+        self._outfit: OutfitAnalyzer | None = None
         self.mp: MediaPipeFaceDetector | None = None
         self.grooming: GroomingAnalyzer | None = None
-        try:
-            self.mp = MediaPipeFaceDetector()
-            self.grooming = GroomingAnalyzer(self.mp)
-        except Exception as exc:  # pragma: no cover
-            print(f"MediaPipe unavailable ({exc}); falling back to Haar/FER pipeline.")
+        skip_server_mp = (os.getenv("UNPAUSE_SKIP_SERVER_MP") or "").strip().lower() in ("1", "true", "yes")
+        if not skip_server_mp:
+            try:
+                self.mp = MediaPipeFaceDetector()
+                self.grooming = GroomingAnalyzer(self.mp)
+            except Exception as exc:  # pragma: no cover
+                print(f"MediaPipe unavailable ({exc}); falling back to Haar/FER pipeline.")
 
         self._mp_lock = threading.Lock()
-        self._outfit_lock = threading.Lock()
         self._mp_ts_ms = 0
         self.voice_available = bool(VoiceMonitor().available)
+
+    def _get_outfit_unlocked(self) -> OutfitAnalyzer:
+        if self._outfit is None:
+            self._outfit = OutfitAnalyzer()
+        return self._outfit
+
+    @property
+    def outfit(self) -> OutfitAnalyzer:
+        with self._outfit_lock:
+            return self._get_outfit_unlocked()
+
+    def has_outfit_detector(self) -> bool:
+        inst = self._outfit
+        garments = getattr(inst, "garments", None) if inst is not None else None
+        return bool(garments and getattr(garments, "detector", None) is not None)
 
     def _next_mp_ts(self) -> int:
         now_ms = int(time.monotonic() * 1000)
@@ -190,7 +207,7 @@ class SharedVideoModels:
         """Build a fresh per-session VideoPipeline reusing shared model weights."""
         pipeline = VideoPipeline.__new__(VideoPipeline)
         pipeline.gaze = GazeDetector()
-        pipeline.outfit = self.outfit
+        pipeline.outfit = self._outfit
         pipeline.grooming = self.grooming
         pipeline.baseline = Baseline()
         pipeline.blink_times = deque()
@@ -203,6 +220,8 @@ class SharedVideoModels:
 
     def analyze_outfit(self, pipeline: VideoPipeline, frame: np.ndarray, face: Any, mp_result: Any = None) -> Any:
         with self._outfit_lock:
+            if pipeline.outfit is None:
+                pipeline.outfit = self._get_outfit_unlocked()
             return pipeline.analyze_outfit(frame, face, mp_result=mp_result)
 
 
@@ -342,12 +361,17 @@ class CoachSession:
 
     def health(self, *, active_sessions: int = 1) -> dict[str, Any]:
         tts_status = self.tts_engine.status()
+        has_outfit_fn = getattr(self.shared, "has_outfit_detector", None)
         with self._lock:
-            garments = getattr(self.pipeline.outfit, "garments", None)
+            if callable(has_outfit_fn):
+                garment_ok = bool(has_outfit_fn())
+            else:
+                garments = getattr(self.pipeline.outfit, "garments", None)
+                garment_ok = bool(garments and getattr(garments, "detector", None) is not None)
             return {
                 "ok": True,
                 "engine": "mediapipe" if self.pipeline.mp is not None else "haar_fallback",
-                "garment_detector": bool(garments and getattr(garments, "detector", None) is not None),
+                "garment_detector": garment_ok,
                 "voice_available": self.shared.voice_available,
                 "audio_available": self.audio.is_available(mode="browser"),
                 "audio_running": self.audio.is_running,
@@ -1302,11 +1326,16 @@ class SessionManager:
     def health_probe(self) -> dict[str, Any]:
         tts_status = get_tts_engine().status()
         shared = self.shared
-        garments = getattr(shared.outfit, "garments", None)
+        has_outfit_fn = getattr(shared, "has_outfit_detector", None)
+        if callable(has_outfit_fn):
+            garment_ok = bool(has_outfit_fn())
+        else:
+            garments = getattr(shared.outfit, "garments", None)
+            garment_ok = bool(garments and getattr(garments, "detector", None) is not None)
         return {
             "ok": True,
             "engine": "mediapipe" if shared.mp is not None else "haar_fallback",
-            "garment_detector": bool(garments and getattr(garments, "detector", None) is not None),
+            "garment_detector": garment_ok,
             "voice_available": shared.voice_available,
             "audio_available": AudioSessionRunner().is_available(mode="browser"),
             "audio_running": False,
