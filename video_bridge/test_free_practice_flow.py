@@ -8,8 +8,10 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+from audio.schemas import WordToken
 from video.detectors import Baseline
 from video_bridge import interviewer, server
+from video_bridge import audio_runner
 
 
 class _FakePipeline:
@@ -453,6 +455,45 @@ class FreePracticeFlowTests(unittest.TestCase):
         self.assertEqual(fb_debrief["per_question"][0]["issues"][0]["quote"], "built the payment router")
         self.assertEqual(fb_debrief["per_question"][0]["followups"][0]["issues"][0]["quote"], "added exponential backoff")
         self.assertTrue(fb_debrief["per_question"][0]["followups"][0]["stronger_rewrite"])
+
+    def test_7_turn_slice_wpm_and_interviewer_pace_thresholds(self) -> None:
+        runner = audio_runner.AudioSessionRunner()
+        short_words = [
+            WordToken(word="word", start_ms=1000 + i * 320, end_ms=1220 + i * 320, probability=0.92)
+            for i in range(6)
+        ]
+        runner._pipeline = SimpleNamespace(
+            stt=SimpleNamespace(all_words=tuple(short_words), repetition_sightings=()),
+            extractor=SimpleNamespace(pauses=()),
+        )
+        short_slice = runner.get_turn_slice(1000, 3200)
+        self.assertIsNone(short_slice["wpm"])
+
+        steady_words = [
+            WordToken(word="word", start_ms=1000 + i * 400, end_ms=1220 + i * 400, probability=0.92)
+            for i in range(12)
+        ]
+        runner._pipeline = SimpleNamespace(
+            stt=SimpleNamespace(all_words=tuple(steady_words), repetition_sightings=()),
+            extractor=SimpleNamespace(pauses=()),
+        )
+        steady_slice = runner.get_turn_slice(1000, 6000)
+        self.assertIsNotNone(steady_slice["wpm"])
+        assert steady_slice["wpm"] is not None
+        self.assertGreaterEqual(steady_slice["wpm"], 140.0)
+        self.assertLessEqual(steady_slice["wpm"], 160.0)
+
+        self.assertIsNone(interviewer._delivery_issue({"wpm": 195}, word_count=12))
+        fast_issue = interviewer._delivery_issue({"wpm": 195}, word_count=24)
+        self.assertIsNotNone(fast_issue)
+        self.assertNotIn("Rushed pace", interviewer._build_tags("six short fast words here", {"wpm": 195}))
+        self.assertIn(
+            "Rushed pace",
+            interviewer._build_tags(
+                "one two three four five six seven eight nine ten eleven twelve",
+                {"wpm": 195},
+            ),
+        )
 
 
 if __name__ == "__main__":

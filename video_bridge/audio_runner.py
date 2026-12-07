@@ -1209,9 +1209,18 @@ class AudioSessionRunner:
                 disfluencies = merge_repetition_sightings(disfluencies, sightings)
         fillers_count = len(disfluencies)
 
-        if wc >= 6:
-            spoken_span_ms = max(0, int(words[-1].end_ms) - int(words[0].start_ms))
-            wpm = round((wc / (spoken_span_ms / 1000.0)) * 60.0, 1) if spoken_span_ms >= 2000 else None
+        pace_words = [
+            w
+            for w in words
+            if (tok := normalize_token(w.word)) and not is_vocal_filler(tok)
+        ]
+        if len(pace_words) >= 10 and wc >= 2:
+            raw_span_ms = max(0, int(words[-1].end_ms) - int(words[0].start_ms))
+            avg_step_ms = (int(words[-1].start_ms) - int(words[0].start_ms)) / (wc - 1)
+            last_dur_ms = max(0, int(words[-1].end_ms) - int(words[-1].start_ms))
+            cadence_tail_ms = int(round(max(0.0, min(500.0, avg_step_ms - last_dur_ms))))
+            spoken_span_ms = raw_span_ms + cadence_tail_ms
+            wpm = round((len(pace_words) / (spoken_span_ms / 1000.0)) * 60.0, 1) if spoken_span_ms >= 4000 else None
         else:
             wpm = None
 

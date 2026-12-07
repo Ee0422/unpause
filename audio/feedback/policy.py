@@ -132,7 +132,7 @@ class CoachingPolicy:
     @staticmethod
     def _is_extreme_breach(bucket: str, metrics: DimensionMetrics) -> bool:
         if bucket == "pace":
-            return metrics.wpm >= 195.0 or metrics.articulation_wpm >= 240.0
+            return metrics.wpm >= 205.0 or (metrics.wpm > 175.0 and metrics.articulation_wpm >= 265.0)
         if bucket == "fluency_filler":
             return (
                 (metrics.fillers_per_min >= 20.0 and metrics.filler_ratio >= 0.12)
@@ -255,7 +255,7 @@ class CoachingPolicy:
             assert metrics is not None
             if metrics.wpm < 105.0:
                 return ("pace_too_slow", "warning", "wpm", float(metrics.wpm), 105.0)
-            return ("pace_too_fast", "warning", "wpm", float(metrics.wpm), 180.0)
+            return ("pace_too_fast", "warning", "wpm", float(metrics.wpm), 185.0)
 
         if bucket == "steadiness":
             rms_drop = float(metrics.rms_drop_db if metrics is not None else acoustic.rms_drop_db)  # type: ignore[union-attr]

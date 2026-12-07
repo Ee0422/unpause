@@ -616,7 +616,7 @@ def _delivery_issue(delivery: dict[str, Any], word_count: int) -> dict[str, Any]
     pause = _pause_issue(delivery, 3000)
     if pause:
         return pause
-    if wpm and wpm > 180:
+    if wpm and wpm > 185 and word_count >= 20:
         return _issue(
             "",
             problem=f"You spoke at ~{round(wpm)} words per minute, which is too fast to follow.",
@@ -725,7 +725,12 @@ def _build_tags(answer_text: str, delivery: dict[str, Any]) -> list[str]:
         tags.append("Brief response")
     if deliv.get("wpm"):
         w = round(float(deliv["wpm"]))
-        tags.append("Rushed pace" if w > 180 else ("Slow pace" if w < 105 else "Steady pace"))
+        if w > 185 and len(ans.split()) >= 10:
+            tags.append("Rushed pace")
+        elif w < 105:
+            tags.append("Slow pace")
+        else:
+            tags.append("Steady pace")
     if deliv.get("eye_contact_pct") is not None:
         tags.append("Steady eye contact" if deliv["eye_contact_pct"] >= 80 else "Drifted off-camera")
     return tags[:3]

@@ -130,8 +130,8 @@ $$\text{SessionScore}_{0..100} = 0.30 \cdot S_{\text{fluency}} + 0.25 \cdot S_{\
   where `voiced_speech_s` sums only non-pause speech intervals (excluding VAD silences `>= 250 ms`).
 - **Bands:**
   - **Optimal:** `125.0 <= wpm <= 165.0` and `articulation_wpm <= 205.0`
-  - **Acceptable (No Alert):** `105.0 <= wpm <= 180.0` and `articulation_wpm <= 225.0`
-  - **Fail — Too Fast (`pace_too_fast`):** `wpm > 180.0` **OR** `articulation_wpm > 225.0`
+  - **Acceptable (No Alert):** `105.0 <= wpm <= 185.0` (smoothed via `alpha = 0.70` EMA over `>= 3 s / >= 6` lexical non-filler words; sustained fast check requires `>= 5 s / >= 10 words`)
+  - **Fail — Too Fast (`pace_too_fast`):** `pace_window_ms >= 5000` **AND** `pace_word_count >= 10` **AND** (`wpm > 185.0` **OR** (`wpm > 165.0` **AND** `articulation_wpm > 260.0`))
   - **Fail — Too Slow (`pace_too_slow`):** `wpm < 105.0` **AND** `longest_pause_ms < 1500` *(if a long pause caused the low WPM, Fluency owns the diagnosis rather than double-penalizing Pace)*
 - **Display Sub-Score (`0–100`):**
   $$S_{\text{pace}} = \begin{cases} 100.0, & 125 \le \text{wpm} \le 165 \\ \max\left(0.0,\, 100.0 \cdot \frac{\text{wpm} - 75.0}{125.0 - 75.0}\right), & \text{wpm} < 125 \\ \max\left(0.0,\, 100.0 \cdot \frac{235.0 - \text{wpm}}{235.0 - 165.0}\right), & \text{wpm} > 165 \end{cases}$$
@@ -212,7 +212,7 @@ $$\text{SessionScore}_{0..100} = 0.30 \cdot S_{\text{fluency}} + 0.25 \cdot S_{\
 ### 6.1 Severity-Tiered Rolling Persistence & `250 ms` Fast-Path DSP
 - **Mild breach (`pace`, `steadiness`, `clarity`, `fluency` fillers/repetitions):** triggers after **2 consecutive failing hops** (`~4.0 s`) OR **3 failing hops within `30,000 ms`**; pure-DSP mild steadiness breaches (`rms_drop_db >= 9.0`, `rms_std_dbfs > 7.5`, `pitch_std_semitones > 5.5`, `pitch_range_p90_p10_semitones > 12.0`) also trigger on the `250 ms` fast-path tick once continuously sustained for `>= 1,800 ms`.
 - **Extreme breach (Option E fast trigger):** fires after **1 hop** (or immediately on the `250 ms` fast-path DSP tick) when severity clearly crosses extreme thresholds:
-  - `pace`: `wpm >= 195.0` or `articulation_wpm >= 240.0`
+  - `pace`: `wpm >= 205.0` or (`wpm > 175.0` and `articulation_wpm >= 265.0`)
   - `fluency_filler`: (`fillers_per_min >= 20.0` and `filler_ratio >= 0.12`) or `repetition_count >= 3`
   - `steadiness`: `rms_drop_db >= 11.0` or `pitch_range_p90_p10_semitones >= 14.5` or `pitch_std_semitones >= 6.8`
   - `clarity`: `clarity_index < 0.50` or `mean_word_confidence < 0.40`

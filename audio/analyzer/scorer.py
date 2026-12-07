@@ -117,7 +117,7 @@ class AudioFeatureExporter:
         if not metrics.has_sufficient_speech:
             return
         if not metrics.pace_passed:
-            if metrics.wpm > 180.0 or metrics.articulation_wpm > 225.0:
+            if metrics.wpm > 185.0 or (metrics.wpm > 165.0 and metrics.articulation_wpm > 260.0):
                 self._emit_throttled(metrics.t_ms, "speed_up", round(metrics.wpm / 145.0, 2))
             elif metrics.wpm < 105.0:
                 self._emit_throttled(metrics.t_ms, "slow_pace", round(metrics.wpm, 1))

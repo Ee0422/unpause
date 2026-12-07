@@ -295,6 +295,94 @@ class TestStage2Analyzer(unittest.TestCase):
         self.assertEqual(m_burst.wpm, 0.0)
         self.assertTrue(m_burst.pace_passed)
 
+    def test_slow_speech_with_natural_pauses_does_not_inflate_wpm(self) -> None:
+        analyzer = RollingAnalyzer(window_ms=8000, trailing_lookahead_ms=500)
+        policy = CoachingPolicy()
+        # 12 words across 6,000 ms (120 WPM true pace) with 1.0 s lead pause, 1.3 s mid pause, 0.5 s tail
+        words = [
+            WordToken(word="word", start_ms=1000 + i * 260, end_ms=1200 + i * 260, probability=0.92)
+            for i in range(6)
+        ] + [
+            WordToken(word="word", start_ms=3900 + i * 260, end_ms=4100 + i * 260, probability=0.92)
+            for i in range(6)
+        ]
+        tw = TranscriptWindow(
+            window_start_ms=0,
+            window_end_ms=6000,
+            effective_window_ms=6000,
+            text=" ".join(w.word for w in words),
+            words=tuple(words),
+            disfluencies=(),
+            word_count=len(words),
+            filler_count=0,
+            repetition_count=0,
+            hedge_count=0,
+            mean_word_confidence=0.92,
+            language="en",
+        )
+        m = analyzer.evaluate(6000, _make_acoustic(6000, voiced_ratio=0.50, voiced_frame_count=90), tw)
+        self.assertLess(m.wpm, 140.0)
+        self.assertTrue(m.pace_passed)
+        self.assertIsNone(policy.on_hop(m))
+
+    def test_brisk_clauses_with_pauses_do_not_trigger_slow_down_when_overall_wpm_normal(self) -> None:
+        analyzer = RollingAnalyzer(window_ms=8000)
+        policy = CoachingPolicy()
+        # 12 words across 5,500 ms (~131 WPM overall) split by a 2.6 s pause -> high articulation_wpm (~248)
+        words = [
+            WordToken(word="word", start_ms=200 + i * 220, end_ms=360 + i * 220, probability=0.92)
+            for i in range(6)
+        ] + [
+            WordToken(word="word", start_ms=4000 + i * 220, end_ms=4160 + i * 220, probability=0.92)
+            for i in range(6)
+        ]
+        tw = TranscriptWindow(
+            window_start_ms=0,
+            window_end_ms=5500,
+            effective_window_ms=5500,
+            text=" ".join(w.word for w in words),
+            words=tuple(words),
+            disfluencies=(),
+            word_count=len(words),
+            filler_count=0,
+            repetition_count=0,
+            hedge_count=0,
+            mean_word_confidence=0.92,
+            language="en",
+        )
+        m = analyzer.evaluate(5500, _make_acoustic(5500, voiced_ratio=0.45, voiced_frame_count=80), tw)
+        self.assertLessEqual(m.wpm, 165.0)
+        self.assertGreater(m.articulation_wpm, 225.0)
+        self.assertTrue(m.pace_passed)
+        self.assertIsNone(policy.on_hop(m))
+
+    def test_leading_vocal_fillers_do_not_shrink_pace_window(self) -> None:
+        analyzer = RollingAnalyzer(window_ms=8000)
+        words = [
+            WordToken(word="um", start_ms=100, end_ms=600, probability=0.90),
+            WordToken(word="uh", start_ms=800, end_ms=1500, probability=0.90),
+        ] + [
+            WordToken(word="word", start_ms=1700 + i * 360, end_ms=1920 + i * 360, probability=0.92)
+            for i in range(11)
+        ]
+        tw = TranscriptWindow(
+            window_start_ms=0,
+            window_end_ms=6000,
+            effective_window_ms=6000,
+            text=" ".join(w.word for w in words),
+            words=tuple(words),
+            disfluencies=(),
+            word_count=len(words),
+            filler_count=2,
+            repetition_count=0,
+            hedge_count=0,
+            mean_word_confidence=0.92,
+            language="en",
+        )
+        m = analyzer.evaluate(6000, _make_acoustic(6000, voiced_ratio=0.60, voiced_frame_count=90), tw)
+        self.assertLess(m.wpm, 120.0)
+        self.assertTrue(m.pace_passed)
+
 
 class TestStage3FeedbackPolicy(unittest.TestCase):
     def setUp(self) -> None:
@@ -314,7 +402,7 @@ class TestStage3FeedbackPolicy(unittest.TestCase):
         return self.analyzer.evaluate(
             t_ms=t_ms,
             acoustic=_make_acoustic(t_ms=t_ms),
-            transcript=_make_transcript(t_ms=t_ms, word_count=25),  # 187.5 WPM (mild: >180, <195)
+            transcript=_make_transcript(t_ms=t_ms, word_count=27),  # 202.5 WPM (mild: >185, <205)
         )
 
     def _extreme_fast_metrics(self, t_ms: int) -> object:
