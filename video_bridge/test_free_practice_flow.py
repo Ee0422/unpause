@@ -555,19 +555,20 @@ class FreePracticeFlowTests(unittest.TestCase):
                 words = [
                     SimpleNamespace(word="hello", start=0.20, end=0.50, probability=0.95),
                     SimpleNamespace(word="preview", start=0.90, end=1.10, probability=0.95),
+                    SimpleNamespace(word="noise", start=1.12, end=1.20, probability=0.25),
                 ]
-                seg = SimpleNamespace(text="hello preview", avg_logprob=-0.2, compression_ratio=1.0, words=words)
+                seg = SimpleNamespace(text="hello preview noise", avg_logprob=-0.2, compression_ratio=1.0, words=words)
                 return [seg], None
 
         stt = audio_runner._BridgeChunkedSTT(
             hop_ms=1200,
-            chunk_ms=3000,
-            overlap_ms=1200,
-            right_lookahead_ms=450,
+            chunk_ms=4000,
+            overlap_ms=1500,
+            right_lookahead_ms=500,
             model=_PreviewModel(),
         )
         pcm = np.zeros(512, dtype=np.int16).tobytes()
-        for idx in range(40):  # 1,280 ms -> triggers 1st hop at 1,216 ms (safe_end=766 ms)
+        for idx in range(40):  # 1,280 ms -> triggers 1st hop at 1,216 ms (safe_end=716 ms)
             t_ms = idx * 32
             stt.push_frame(
                 AudioFrame(
@@ -583,15 +584,49 @@ class FreePracticeFlowTests(unittest.TestCase):
             )
 
         self.assertEqual([w.word for w in stt.all_words], ["hello"])
+        # Low-probability (0.25) edge guess must be filtered from tentative preview.
         self.assertEqual([w.word for w in stt.tentative_words], ["preview"])
 
-        stt.flush(1280)
-        self.assertEqual([w.word for w in stt.all_words], ["hello", "preview"])
+        # Backlog deferral: while _defer_decode is True, frames buffer without decoding;
+        # once cleared, the very next frame triggers the deferred catch-up decode.
+        calls_before_defer = stt.decode_calls
+        stt._defer_decode = True
+        for idx in range(40, 90):  # +1,600 ms
+            stt.push_frame(
+                AudioFrame(
+                    frame_index=idx,
+                    t_ms=idx * 32,
+                    duration_ms=32,
+                    sample_rate_hz=16000,
+                    channels=1,
+                    pcm_s16le=pcm,
+                    is_gated_tts=False,
+                ),
+                is_speech=True,
+            )
+        self.assertEqual(stt.decode_calls, calls_before_defer)
+        stt._defer_decode = False
+        stt.push_frame(
+            AudioFrame(
+                frame_index=90,
+                t_ms=90 * 32,
+                duration_ms=32,
+                sample_rate_hz=16000,
+                channels=1,
+                pcm_s16le=pcm,
+                is_gated_tts=False,
+            ),
+            is_speech=True,
+        )
+        self.assertEqual(stt.decode_calls, calls_before_defer + 1)
+
+        stt.flush(2912)
+        self.assertEqual([w.word for w in stt.all_words], ["hello", "preview", "noise"])
         self.assertEqual(stt.tentative_words, ())
 
         stt.clear_tentative()
         self.assertEqual(stt.tentative_words, ())
-        stt.replace_turn_words(0, 1280, [WordToken("clean", 100, 400, 0.99)])
+        stt.replace_turn_words(0, 2912, [WordToken("clean", 100, 400, 0.99)])
         self.assertEqual([w.word for w in stt.all_words], ["clean"])
         self.assertEqual(stt.tentative_words, ())
 

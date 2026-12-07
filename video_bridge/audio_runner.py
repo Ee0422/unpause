@@ -260,6 +260,7 @@ class _BridgeChunkedSTT(ChunkedEnglishSTT):
         self._tentative_words: list[Any] = []
         self._pending_tentative: list[Any] = []
         self._decoding_final = False
+        self._defer_decode = False
         super().__init__(*args, **kwargs)
 
     def reset(self) -> None:
@@ -290,7 +291,10 @@ class _BridgeChunkedSTT(ChunkedEnglishSTT):
         for seg_words in segments:
             if not self._decoding_final:
                 for w in seg_words:
-                    if ((int(w.start_ms) + int(w.end_ms)) / 2.0) > safe_end:
+                    if (
+                        ((int(w.start_ms) + int(w.end_ms)) / 2.0) > safe_end
+                        and float(getattr(w, "probability", 0.0)) >= 0.45
+                    ):
                         self._pending_tentative.append(w)
             committed_seg = [w for w in seg_words if int(w.end_ms) <= safe_end]
             if len(committed_seg) < 2:
@@ -302,6 +306,16 @@ class _BridgeChunkedSTT(ChunkedEnglishSTT):
                     continue
                 self._repetition_sightings.append(hit)
                 earlier.append(hit)
+
+    def push_frame(self, frame: Any, is_speech: bool) -> Any:
+        if not self._defer_decode:
+            return super().push_frame(frame, is_speech=is_speech)
+        saved_hop = self.hop_ms
+        self.hop_ms = 10**9
+        try:
+            return super().push_frame(frame, is_speech=is_speech)
+        finally:
+            self.hop_ms = saved_hop
 
     def _decode_and_stitch(self, t_now_ms: int, final: bool = False) -> None:
         self._last_safe_end_ms = int(t_now_ms) if final else max(0, int(t_now_ms) - int(self.right_lookahead_ms))
@@ -528,6 +542,8 @@ class _ObservableAudioPipeline(AudioCoachPipeline):
 
     def _process_stt_item(self, frame: Any, feats: Any, mean_rms: float) -> None:
         self._stt_busy = True
+        if hasattr(self.stt, "_defer_decode"):
+            self.stt._defer_decode = bool(self.async_stt and self._stt_queue.qsize() >= 48)
         try:
             super()._process_stt_item(frame, feats, mean_rms)
         finally:
@@ -899,11 +915,11 @@ class AudioSessionRunner:
             "model": shared_model,
         }
         if mode == "browser":
-            # Snappier streaming cadence (~1.2 s hop over 4.2 s slice) while preserving CPU budget.
-            stt_kwargs["hop_ms"] = 1200
-            stt_kwargs["chunk_ms"] = 3000
-            stt_kwargs["overlap_ms"] = 1200
-            stt_kwargs["right_lookahead_ms"] = 450
+            # Keep full 5.5 s context (4.0 s + 1.5 s overlap); tiny.en runs faster hops than base.en/small.en.
+            stt_kwargs["hop_ms"] = 1200 if "tiny" in resolved_model.lower() else 1600
+            stt_kwargs["chunk_ms"] = 4000
+            stt_kwargs["overlap_ms"] = 1500
+            stt_kwargs["right_lookahead_ms"] = 500
             stt = _BridgeChunkedSTT(**stt_kwargs)
         else:
             stt = ChunkedEnglishSTT(**stt_kwargs)
@@ -921,7 +937,7 @@ class AudioSessionRunner:
             interrupt_immediately=(str(cue_timing).strip().lower() == "immediate")
         )
         if mode == "browser" and hasattr(pipeline.analyzer, "trailing_lookahead_ms"):
-            pipeline.analyzer.trailing_lookahead_ms = 450
+            pipeline.analyzer.trailing_lookahead_ms = 500
 
         browser_source: BrowserAudioSource | None = None
         interviewer_tts = None

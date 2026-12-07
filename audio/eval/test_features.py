@@ -443,27 +443,27 @@ class TestStage1Features(unittest.TestCase):
         )
         self.assertEqual([w.word for w in merged_weeks], ["two", "weeks,", "P99"])
 
-    def test_stt_flushes_uncommitted_tail_on_first_silent_hop_only(self) -> None:
+    def test_stt_skips_silent_hops_without_redecoding(self) -> None:
         class _TailModel:
             def transcribe(self, _audio: np.ndarray, **_kwargs: object) -> tuple[list[object], None]:
                 words = [
-                    type("_W", (), {"word": "hello", "start": 0.20, "end": 0.50, "probability": 0.95})(),
-                    type("_W", (), {"word": "world", "start": 0.90, "end": 1.12, "probability": 0.95})(),
+                    type("_W", (), {"word": "hello", "start": 0.20, "end": 0.45, "probability": 0.95})(),
+                    type("_W", (), {"word": "world", "start": 0.70, "end": 0.92, "probability": 0.95})(),
                 ]
                 seg = type("_S", (), {"text": "hello world", "avg_logprob": -0.2, "compression_ratio": 1.0, "words": words})()
                 return [seg], None
 
         stt = ChunkedEnglishSTT(
             hop_ms=1000,
-            chunk_ms=3000,
-            overlap_ms=1200,
+            chunk_ms=4000,
+            overlap_ms=1500,
             right_lookahead_ms=500,
             model=_TailModel(),
         )
         pcm = np.zeros(512, dtype=np.int16).tobytes()
         for idx in range(160):  # 5,120 ms total
             t_ms = idx * 32
-            is_sp = t_ms < 1152
+            is_sp = t_ms < 960
             stt.push_frame(
                 AudioFrame(
                     frame_index=idx,
@@ -477,9 +477,13 @@ class TestStage1Features(unittest.TestCase):
                 is_speech=is_sp,
             )
 
+        self.assertEqual([w.word for w in stt.all_words], ["hello"])
+        self.assertEqual(stt.decode_calls, 1)
+        self.assertGreaterEqual(stt.skipped_silent_hops, 4)
+
+        stt.flush(5120)
         self.assertEqual([w.word for w in stt.all_words], ["hello", "world"])
         self.assertEqual(stt.decode_calls, 2)
-        self.assertGreaterEqual(stt.skipped_silent_hops, 3)
 
 
 if __name__ == "__main__":

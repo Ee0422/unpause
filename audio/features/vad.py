@@ -175,7 +175,7 @@ class VoiceActivityDetector:
         hangover_frames: int = 2,
         min_pause_ms: int = 1200,
         energy_threshold_dbfs: float = -38.0,
-        silero_energy_floor_dbfs: float = -50.0,
+        silero_energy_floor_dbfs: float = -44.0,
     ) -> None:
         self.speech_threshold = float(speech_threshold)
         self.silence_threshold = float(silence_threshold)

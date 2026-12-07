@@ -8,6 +8,12 @@ export async function updateSession(request: NextRequest) {
     return NextResponse.next({ request });
   }
 
+  // Skip external Supabase auth checks on high-frequency live coaching streams & polls
+  // (/api/video-coach/audio-chunk, /frame, /audio-state) so guest/signed-in audio never stalls.
+  if (request.nextUrl.pathname.startsWith("/api/video-coach/")) {
+    return NextResponse.next({ request });
+  }
+
   // If Supabase ever falls back to Site URL (`/?code=...`) instead of `/auth/callback`,
   // forward the PKCE code to `/auth/callback` so sign-in still completes cleanly.
   if (request.nextUrl.pathname === "/" && request.nextUrl.searchParams.has("code")) {

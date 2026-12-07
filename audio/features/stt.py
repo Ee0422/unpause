@@ -33,9 +33,38 @@ DevicePreference = Literal["auto", "cpu", "cuda"]
 
 
 def default_cpu_threads() -> int:
-    """Return balanced CPU thread count capped at 8 (~physical core count)."""
+    """Return balanced CPU thread count capped at 8 (~physical core or container vCPU quota)."""
+    env_override = (os.getenv("UNPAUSE_WHISPER_THREADS") or "").strip()
+    if env_override.isdigit() and int(env_override) > 0:
+        return max(1, min(8, int(env_override)))
+
     logical = os.cpu_count() or 4
     est_physical = max(1, logical // 2) if logical >= 4 else logical
+
+    if os.name == "posix":
+        quota_vcpus: int | None = None
+        try:
+            with open("/sys/fs/cgroup/cpu.max", "r", encoding="utf-8") as f:
+                parts = f.read().strip().split()
+            if len(parts) >= 2 and parts[0] != "max":
+                q, p = int(parts[0]), int(parts[1])
+                if q > 0 and p > 0:
+                    quota_vcpus = max(1, math.ceil(q / p))
+        except OSError:
+            pass
+        if quota_vcpus is None:
+            try:
+                with open("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "r", encoding="utf-8") as fq:
+                    q = int(fq.read().strip())
+                with open("/sys/fs/cgroup/cpu/cpu.cfs_period_us", "r", encoding="utf-8") as fp:
+                    p = int(fp.read().strip())
+                if q > 0 and p > 0:
+                    quota_vcpus = max(1, math.ceil(q / p))
+            except OSError:
+                pass
+        if quota_vcpus is not None:
+            est_physical = min(est_physical, quota_vcpus)
+
     return max(1, min(8, est_physical))
 
 
@@ -626,20 +655,8 @@ class ChunkedEnglishSTT:
         if t_now_ms - self._last_hop_ms < self.hop_ms:
             return None
 
-        has_uncommitted_tail = (
-            self._last_voiced_ms is not None
-            and self._last_commit_ms < self._last_voiced_ms
-            and (t_now_ms - self._last_voiced_ms) <= self.window_ms
-        )
-        if self._voiced_frames_in_hop > 0 or has_uncommitted_tail:
-            prev_decodes = self._decode_calls
+        if self._voiced_frames_in_hop > 0:
             self._decode_and_stitch(t_now_ms=t_now_ms)
-            if (
-                self._voiced_frames_in_hop == 0
-                and self._last_voiced_ms is not None
-                and self._decode_calls == prev_decodes
-            ):
-                self._last_commit_ms = max(self._last_commit_ms, self._last_voiced_ms)
         else:
             self._skipped_silent_hops += 1
 
