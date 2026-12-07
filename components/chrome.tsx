@@ -82,7 +82,11 @@ export function SiteHeader() {
           <div className="header-actions">
             {user ? (
               <>
-                <span className="header-user" title={user.email}>
+                <Link
+                  href="/dashboard"
+                  className="header-user"
+                  title={user.email ? `${user.email} · Open dashboard` : "Open dashboard"}
+                >
                   {user.avatar ? (
                     // eslint-disable-next-line @next/next/no-img-element
                     <img src={user.avatar} alt="" className="header-avatar" />
@@ -92,7 +96,10 @@ export function SiteHeader() {
                     </span>
                   )}
                   <span className="header-user-name">{user.name ?? user.email}</span>
-                </span>
+                </Link>
+                <Link href="/practice" className="btn btn-solid">
+                  Practice
+                </Link>
                 <form action="/auth/signout" method="post">
                   <button type="submit" className="btn btn-ghost">
                     Log out

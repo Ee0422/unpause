@@ -257,18 +257,41 @@ class _BridgeChunkedSTT(ChunkedEnglishSTT):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         self._words_lock = threading.Lock()
         self._last_safe_end_ms = 0
+        self._tentative_words: list[Any] = []
+        self._pending_tentative: list[Any] = []
+        self._decoding_final = False
         super().__init__(*args, **kwargs)
+
+    def reset(self) -> None:
+        super().reset()
+        with self._words_lock:
+            self._tentative_words = []
+            self._pending_tentative = []
+
+    def clear_tentative(self) -> None:
+        with self._words_lock:
+            self._tentative_words = []
+            self._pending_tentative = []
 
     @property
     def all_words(self) -> tuple[Any, ...]:
         with self._words_lock:
             return tuple(self._all_words)
 
+    @property
+    def tentative_words(self) -> tuple[Any, ...]:
+        with self._words_lock:
+            return tuple(self._tentative_words)
+
     def _record_repetition_sightings(self, segments: list[list[Any]]) -> None:
-        """Record only committed, high-confidence, non-overlapping repetitions."""
+        """Record committed repetitions and capture display-only right-edge preview words."""
         earlier = list(self._repetition_sightings)
         safe_end = int(self._last_safe_end_ms)
         for seg_words in segments:
+            if not self._decoding_final:
+                for w in seg_words:
+                    if ((int(w.start_ms) + int(w.end_ms)) / 2.0) > safe_end:
+                        self._pending_tentative.append(w)
             committed_seg = [w for w in seg_words if int(w.end_ms) <= safe_end]
             if len(committed_seg) < 2:
                 continue
@@ -282,9 +305,35 @@ class _BridgeChunkedSTT(ChunkedEnglishSTT):
 
     def _decode_and_stitch(self, t_now_ms: int, final: bool = False) -> None:
         self._last_safe_end_ms = int(t_now_ms) if final else max(0, int(t_now_ms) - int(self.right_lookahead_ms))
+        self._decoding_final = bool(final)
+        self._pending_tentative = []
         super()._decode_and_stitch(t_now_ms=t_now_ms, final=final)
         with self._words_lock:
             self._all_words = _dedupe_overlapping_words(self._all_words)
+            if final:
+                self._tentative_words = []
+            else:
+                cand = _dedupe_overlapping_words(self._pending_tentative)
+                if self._all_words and cand:
+                    tail = self._all_words[-3:]
+                    last_end = int(self._all_words[-1].end_ms)
+                    filtered: list[Any] = []
+                    for w in cand:
+                        if int(w.end_ms) <= last_end:
+                            continue
+                        if any(
+                            _temporal_overlap(prev, w)
+                            or (
+                                (int(w.start_ms) - int(prev.end_ms)) <= 350
+                                and _tokens_match_at_seam(prev.word, w.word)
+                            )
+                            for prev in tail
+                        ):
+                            continue
+                        filtered.append(w)
+                    self._tentative_words = filtered
+                else:
+                    self._tentative_words = cand
 
     def replace_turn_words(self, start_ms: int, end_ms: int, clean_words: list[Any]) -> None:
         """Replace streaming words in [start_ms, end_ms] with a clean full-utterance decode."""
@@ -298,6 +347,8 @@ class _BridgeChunkedSTT(ChunkedEnglishSTT):
             merged = sorted(kept + list(clean_words), key=lambda w: (int(w.start_ms), int(w.end_ms)))
             self._all_words = _dedupe_overlapping_words(merged)
             self._rolling_words = list(self._all_words[-60:])
+            self._tentative_words = []
+            self._pending_tentative = []
 
         clean_reps = {
             (d.text, int(d.t_ms))
@@ -637,8 +688,31 @@ class _ObservableAudioPipeline(AudioCoachPipeline):
             )
             turn_spans = [(int(d.t_ms), int(d.end_ms), str(d.kind)) for d in turn_dis]
             turn_words = self._serialize_words(turn_slice, turn_spans)
+            committed_ref = turn_slice
         else:
             turn_words = recent_words
+            committed_ref = recent
+
+        raw_tentative = list(getattr(self.stt, "tentative_words", ()))
+        if turn_start_ms is not None:
+            raw_tentative = [w for w in raw_tentative if int(w.end_ms) >= int(turn_start_ms)]
+        if committed_ref and raw_tentative:
+            last_end = int(committed_ref[-1].end_ms)
+            tail = committed_ref[-3:]
+            raw_tentative = [
+                w
+                for w in raw_tentative
+                if int(w.end_ms) > last_end
+                and not any(
+                    _temporal_overlap(prev, w)
+                    or (
+                        (int(w.start_ms) - int(prev.end_ms)) <= 350
+                        and _tokens_match_at_seam(prev.word, w.word)
+                    )
+                    for prev in tail
+                )
+            ]
+        tentative_words = self._serialize_words(raw_tentative, [])
 
         spoken_cues_queue = (
             self.tts.list_recent() if hasattr(self.tts, "list_recent") else []
@@ -660,6 +734,7 @@ class _ObservableAudioPipeline(AudioCoachPipeline):
                 "text": full_text,
                 "recent_words": recent_words,
                 "turn_words": turn_words,
+                "tentative_words": tentative_words,
                 "word_count": len(words),
             },
             "alerts": alerts,
@@ -824,9 +899,11 @@ class AudioSessionRunner:
             "model": shared_model,
         }
         if mode == "browser":
-            # Balanced cadence: smooth Live Notes updates without slicing through syllables.
-            stt_kwargs["hop_ms"] = 1600
-            stt_kwargs["right_lookahead_ms"] = 500
+            # Snappier streaming cadence (~1.2 s hop over 4.2 s slice) while preserving CPU budget.
+            stt_kwargs["hop_ms"] = 1200
+            stt_kwargs["chunk_ms"] = 3000
+            stt_kwargs["overlap_ms"] = 1200
+            stt_kwargs["right_lookahead_ms"] = 450
             stt = _BridgeChunkedSTT(**stt_kwargs)
         else:
             stt = ChunkedEnglishSTT(**stt_kwargs)
@@ -844,7 +921,7 @@ class AudioSessionRunner:
             interrupt_immediately=(str(cue_timing).strip().lower() == "immediate")
         )
         if mode == "browser" and hasattr(pipeline.analyzer, "trailing_lookahead_ms"):
-            pipeline.analyzer.trailing_lookahead_ms = 500
+            pipeline.analyzer.trailing_lookahead_ms = 450
 
         browser_source: BrowserAudioSource | None = None
         interviewer_tts = None
@@ -980,6 +1057,8 @@ class AudioSessionRunner:
         with self._lock:
             pipeline = self._pipeline
         if pipeline is not None:
+            if hasattr(pipeline.stt, "clear_tentative"):
+                pipeline.stt.clear_tentative()
             if hasattr(pipeline.tts, "clear"):
                 pipeline.tts.clear()
             if hasattr(pipeline.vad, "reset_turn_pause_state"):
@@ -1314,7 +1393,7 @@ class AudioSessionRunner:
                 "metrics": None,
                 "session_score": None,
                 "details": None,
-                "transcript": {"text": "", "recent_words": [], "turn_words": [], "word_count": 0},
+                "transcript": {"text": "", "recent_words": [], "turn_words": [], "tentative_words": [], "word_count": 0},
                 "alerts": [],
                 "latest_alert": None,
                 "spoken_cues_queue": [],

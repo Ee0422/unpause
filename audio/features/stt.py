@@ -626,8 +626,20 @@ class ChunkedEnglishSTT:
         if t_now_ms - self._last_hop_ms < self.hop_ms:
             return None
 
-        if self._voiced_frames_in_hop > 0:
+        has_uncommitted_tail = (
+            self._last_voiced_ms is not None
+            and self._last_commit_ms < self._last_voiced_ms
+            and (t_now_ms - self._last_voiced_ms) <= self.window_ms
+        )
+        if self._voiced_frames_in_hop > 0 or has_uncommitted_tail:
+            prev_decodes = self._decode_calls
             self._decode_and_stitch(t_now_ms=t_now_ms)
+            if (
+                self._voiced_frames_in_hop == 0
+                and self._last_voiced_ms is not None
+                and self._decode_calls == prev_decodes
+            ):
+                self._last_commit_ms = max(self._last_commit_ms, self._last_voiced_ms)
         else:
             self._skipped_silent_hops += 1
 

@@ -8,10 +8,11 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import numpy as np
 from audio.features.vad import PauseInterval
 from audio.feedback.echo_gate import HalfDuplexEchoGate
 from audio.feedback.tts import MockTTSBackend
-from audio.schemas import AcousticFeatures, WordToken
+from audio.schemas import AcousticFeatures, AudioFrame, WordToken
 from video.detectors import Baseline
 from video_bridge import interviewer, server
 from video_bridge import audio_runner
@@ -547,6 +548,52 @@ class FreePracticeFlowTests(unittest.TestCase):
         self.assertIsNotNone(delivered)
         assert delivered is not None
         self.assertEqual(delivered.reason_code, "fluency_long_pause")
+
+    def test_9_bridge_stt_tentative_words_preview(self) -> None:
+        class _PreviewModel:
+            def transcribe(self, _audio: object, **_kwargs: object) -> tuple[list[object], None]:
+                words = [
+                    SimpleNamespace(word="hello", start=0.20, end=0.50, probability=0.95),
+                    SimpleNamespace(word="preview", start=0.90, end=1.10, probability=0.95),
+                ]
+                seg = SimpleNamespace(text="hello preview", avg_logprob=-0.2, compression_ratio=1.0, words=words)
+                return [seg], None
+
+        stt = audio_runner._BridgeChunkedSTT(
+            hop_ms=1200,
+            chunk_ms=3000,
+            overlap_ms=1200,
+            right_lookahead_ms=450,
+            model=_PreviewModel(),
+        )
+        pcm = np.zeros(512, dtype=np.int16).tobytes()
+        for idx in range(40):  # 1,280 ms -> triggers 1st hop at 1,216 ms (safe_end=766 ms)
+            t_ms = idx * 32
+            stt.push_frame(
+                AudioFrame(
+                    frame_index=idx,
+                    t_ms=t_ms,
+                    duration_ms=32,
+                    sample_rate_hz=16000,
+                    channels=1,
+                    pcm_s16le=pcm,
+                    is_gated_tts=False,
+                ),
+                is_speech=(t_ms < 1120),
+            )
+
+        self.assertEqual([w.word for w in stt.all_words], ["hello"])
+        self.assertEqual([w.word for w in stt.tentative_words], ["preview"])
+
+        stt.flush(1280)
+        self.assertEqual([w.word for w in stt.all_words], ["hello", "preview"])
+        self.assertEqual(stt.tentative_words, ())
+
+        stt.clear_tentative()
+        self.assertEqual(stt.tentative_words, ())
+        stt.replace_turn_words(0, 1280, [WordToken("clean", 100, 400, 0.99)])
+        self.assertEqual([w.word for w in stt.all_words], ["clean"])
+        self.assertEqual(stt.tentative_words, ())
 
 
 if __name__ == "__main__":

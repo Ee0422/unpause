@@ -126,6 +126,7 @@ interface AudioStateResponse {
     text: string;
     recent_words: TranscriptWord[];
     turn_words?: TranscriptWord[];
+    tentative_words?: TranscriptWord[];
     word_count: number;
   };
   latest_alert: {
@@ -307,6 +308,7 @@ export default function PracticeRoom() {
   const mountedRef = useRef(true);
   const liveNotesBodyRef = useRef<HTMLDivElement | null>(null);
   const liveNotesPinnedRef = useRef(true);
+  const liveNotesAutoScrollingRef = useRef(false);
   const [liveNotesPinned, setLiveNotesPinned] = useState(true);
   const phaseRef = useRef<PracticePhase>("setup");
   const sessionIdRef = useRef(sessionId);
@@ -486,18 +488,27 @@ export default function PracticeRoom() {
   useEffect(() => {
     if (phase !== "live" || bridgeStatus !== "online") return;
     let cancelled = false;
+    let inFlight = false;
+    let reqSeq = 0;
+    let appliedSeq = 0;
     const poll = async () => {
+      if (inFlight) return;
+      inFlight = true;
+      const seq = ++reqSeq;
       try {
         const res = await fetch("/api/video-coach/audio-state", {
           cache: "no-store",
           headers: { "X-Session-Id": sessionIdRef.current },
         });
         const data: AudioStateResponse = await res.json();
-        if (!cancelled && data?.ok) {
+        if (!cancelled && data?.ok && seq > appliedSeq) {
+          appliedSeq = seq;
           setAudioState(data);
         }
       } catch {
         // Ignore transient poll errors.
+      } finally {
+        inFlight = false;
       }
     };
     poll();
@@ -613,6 +624,7 @@ export default function PracticeRoom() {
               transcript: {
                 ...prev.transcript,
                 turn_words: [],
+                tentative_words: [],
               },
             }
           : prev
@@ -1160,8 +1172,17 @@ export default function PracticeRoom() {
     phase === "live"
       ? (audioState?.transcript?.turn_words ?? audioState?.transcript?.recent_words ?? [])
       : [];
+  const tentativeWords =
+    phase === "live" && turnStage === "answering"
+      ? (audioState?.transcript?.tentative_words ?? [])
+      : [];
+  const hasLiveWords = words.length > 0 || tentativeWords.length > 0;
   const lastLiveWord = words.length > 0 ? words[words.length - 1] : null;
-  const liveNotesSig = `${words.length}:${lastLiveWord?.start_ms ?? 0}:${lastLiveWord?.word ?? ""}`;
+  const lastTentativeWord =
+    tentativeWords.length > 0 ? tentativeWords[tentativeWords.length - 1] : null;
+  const wordsChars = words.reduce((acc, w) => acc + w.word.length, 0);
+  const tentativeChars = tentativeWords.reduce((acc, w) => acc + w.word.length, 0);
+  const liveNotesSig = `${words.length}:${wordsChars}:${lastLiveWord?.start_ms ?? 0}:${lastLiveWord?.word ?? ""}|${tentativeWords.length}:${tentativeChars}:${lastTentativeWord?.start_ms ?? 0}:${lastTentativeWord?.word ?? ""}`;
   const mic = audioState?.mic;
   const metrics = audioState?.metrics;
   const liveWpm =
@@ -1229,9 +1250,10 @@ export default function PracticeRoom() {
           : "middle";
 
   const handleLiveNotesScroll = useCallback(() => {
+    if (liveNotesAutoScrollingRef.current) return;
     const el = liveNotesBodyRef.current;
     if (!el) return;
-    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 36;
+    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 56;
     liveNotesPinnedRef.current = atBottom;
     setLiveNotesPinned(atBottom);
   }, []);
@@ -1241,7 +1263,11 @@ export default function PracticeRoom() {
     setLiveNotesPinned(true);
     const el = liveNotesBodyRef.current;
     if (el) {
+      liveNotesAutoScrollingRef.current = true;
       el.scrollTop = el.scrollHeight;
+      requestAnimationFrame(() => {
+        liveNotesAutoScrollingRef.current = false;
+      });
     }
   }, []);
 
@@ -1253,7 +1279,19 @@ export default function PracticeRoom() {
   useEffect(() => {
     const el = liveNotesBodyRef.current;
     if (!el || !liveNotesPinnedRef.current) return;
-    el.scrollTop = el.scrollHeight;
+    let raf2 = 0;
+    const raf1 = requestAnimationFrame(() => {
+      liveNotesAutoScrollingRef.current = true;
+      el.scrollTop = el.scrollHeight;
+      raf2 = requestAnimationFrame(() => {
+        liveNotesAutoScrollingRef.current = false;
+      });
+    });
+    return () => {
+      cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+      liveNotesAutoScrollingRef.current = false;
+    };
   }, [liveNotesSig, activeQuestion, phase]);
 
   return (
@@ -1280,7 +1318,7 @@ export default function PracticeRoom() {
             <span className="room-script-dot" />
             <span className="room-script-dot" />
             <span className="room-script-title">Live notes</span>
-            {phase === "live" && words.length > 0 && !liveNotesPinned && (
+            {phase === "live" && hasLiveWords && !liveNotesPinned && (
               <button type="button" className="room-script-jump" onClick={jumpToLatestNotes}>
                 ↓ Latest
               </button>
@@ -1292,7 +1330,7 @@ export default function PracticeRoom() {
             ref={liveNotesBodyRef}
             onScroll={handleLiveNotesScroll}
           >
-            {words.length === 0 ? (
+            {!hasLiveWords ? (
               <p className="rs-line">
                 {phase === "live"
                   ? "Listening — your spoken words for this question appear here."
@@ -1305,6 +1343,11 @@ export default function PracticeRoom() {
                     key={`${w.start_ms}-${idx}`}
                     className={w.disfluency ? "ac-word-filler" : undefined}
                   >
+                    {w.word}{" "}
+                  </span>
+                ))}
+                {tentativeWords.map((w, idx) => (
+                  <span key={`t-${w.start_ms}-${idx}`} className="ac-word-tentative">
                     {w.word}{" "}
                   </span>
                 ))}

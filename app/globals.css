@@ -1253,12 +1253,25 @@ h3.title-in,
   font-size: 14.5px;
   font-weight: 500;
   max-width: 200px;
+  color: inherit;
+  text-decoration: none;
+  transition: opacity 150ms ease;
+}
+
+.header-user:hover {
+  opacity: 0.78;
 }
 
 .header-user-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+@media (max-width: 640px) {
+  .header-user-name {
+    display: none;
+  }
 }
 
 .header-avatar {
@@ -2158,6 +2171,11 @@ h3.title-in,
   text-decoration: underline;
   text-decoration-style: dotted;
   text-underline-offset: 3px;
+}
+
+.ac-word-tentative {
+  color: var(--muted);
+  opacity: 0.78;
 }
 
 .ac-score-hero {
