@@ -1,12 +1,12 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  fetchCloudHistory,
   fmtDateLabel,
   isAuthConfigured,
   loadHistory,
-  mapCloudSessionsToDebriefs,
   questionCount,
   type SavedDebrief,
 } from "@/lib/debriefs";
@@ -35,28 +35,35 @@ const SKILLS = [
 export default function Dashboard() {
   const [history, setHistory] = useState<SavedDebrief[] | null>(null);
   const [hover, setHover] = useState<number | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
 
-  useEffect(() => {
+  const loadSessions = useCallback(async () => {
+    setLoadError(null);
     if (!isAuthConfigured()) {
       setHistory(loadHistory());
       return;
     }
-    let cancelled = false;
-    (async () => {
-      const res = await fetch("/api/sessions", { cache: "no-store" });
-      if (res.status === 401) {
-        if (!cancelled) setHistory(loadHistory());
-        return;
-      }
-      const data = await res.json();
-      if (cancelled) return;
-      const sessions = Array.isArray(data?.sessions) ? data.sessions : [];
-      setHistory(mapCloudSessionsToDebriefs(sessions));
-    })();
-    return () => {
-      cancelled = true;
-    };
+    const res = await fetchCloudHistory();
+    if (!mountedRef.current) return;
+    if (res.status === "unauthenticated") {
+      setHistory(loadHistory());
+      return;
+    }
+    if (res.status === "error") {
+      setLoadError(res.error);
+      return;
+    }
+    setHistory(res.items);
   }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    void loadSessions();
+    return () => {
+      mountedRef.current = false;
+    };
+  }, [loadSessions]);
 
   const items = history ?? [];
   const scored = items.filter((d) => d.summary.audio?.session_score);
@@ -98,6 +105,15 @@ export default function Dashboard() {
           )}
         </h1>
       </header>
+
+      {loadError && (
+        <p className="small-print save-notice" role="alert">
+          {loadError}{" "}
+          <button type="button" className="st-text-btn" onClick={() => void loadSessions()}>
+            Try again
+          </button>
+        </p>
+      )}
 
       <section className="dash-start">
         <div>

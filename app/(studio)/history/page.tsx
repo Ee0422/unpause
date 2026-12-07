@@ -1,18 +1,19 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import DebriefView from "@/components/debrief-view";
 import DeliveryDetailsDrawer from "@/components/delivery-details-drawer";
 import {
   deleteAllSessionsFromCloud,
   deleteSessionFromCloud,
+  fetchCloudHistory,
   fmtDateLabel,
   isAuthConfigured,
   loadHistory,
-  mapCloudSessionsToDebriefs,
   persistHistory,
   questionCount,
+  syncLocalDebriefToCloud,
   type SavedDebrief,
 } from "@/lib/debriefs";
 
@@ -21,43 +22,88 @@ export default function History() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [signedIn, setSignedIn] = useState<boolean | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [localUnsynced, setLocalUnsynced] = useState<SavedDebrief[]>([]);
+  const [syncingLocal, setSyncingLocal] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [localBannerDismissed, setLocalBannerDismissed] = useState(false);
+  const mountedRef = useRef(true);
 
-  useEffect(() => {
+  const loadSessions = useCallback(async () => {
+    setLoadError(null);
     if (!isAuthConfigured()) {
       // Auth layer disabled: fall back to local history so the page still works.
       setSignedIn(false);
+      setLocalUnsynced([]);
       const list = loadHistory();
       setItems(list);
       const wanted = new URLSearchParams(window.location.search).get("id");
       setSelectedId(list.find((d) => d.id === wanted)?.id ?? list[0]?.id ?? null);
       return;
     }
-    let cancelled = false;
-    (async () => {
-      const res = await fetch("/api/sessions", { cache: "no-store" });
-      if (res.status === 401) {
-        if (!cancelled) {
-          setSignedIn(false);
-          const list = loadHistory();
-          setItems(list);
-          const wanted = new URLSearchParams(window.location.search).get("id");
-          setSelectedId(list.find((d) => d.id === wanted)?.id ?? list[0]?.id ?? null);
-        }
-        return;
-      }
-      const data = await res.json();
-      if (cancelled) return;
-      setSignedIn(true);
-      const sessions = Array.isArray(data?.sessions) ? data.sessions : [];
-      const list = mapCloudSessionsToDebriefs(sessions);
+
+    const res = await fetchCloudHistory();
+    if (!mountedRef.current) return;
+
+    if (res.status === "unauthenticated") {
+      setSignedIn(false);
+      setLocalUnsynced([]);
+      const list = loadHistory();
       setItems(list);
       const wanted = new URLSearchParams(window.location.search).get("id");
       setSelectedId(list.find((d) => d.id === wanted)?.id ?? list[0]?.id ?? null);
-    })();
-    return () => {
-      cancelled = true;
-    };
+      return;
+    }
+
+    if (res.status === "error") {
+      setLoadError(res.error);
+      setItems(null);
+      return;
+    }
+
+    setSignedIn(true);
+    setItems(res.items);
+    const wanted = new URLSearchParams(window.location.search).get("id");
+    setSelectedId(res.items.find((d) => d.id === wanted)?.id ?? res.items[0]?.id ?? null);
+    setLocalUnsynced(loadHistory());
   }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    setLocalBannerDismissed(false);
+    void loadSessions();
+    return () => {
+      mountedRef.current = false;
+    };
+  }, [loadSessions]);
+
+  const syncAllLocalToCloud = async () => {
+    if (syncingLocal || localUnsynced.length === 0) return;
+    setSyncingLocal(true);
+    setSyncError(null);
+    try {
+      const remaining: SavedDebrief[] = [];
+      let lastError: string | null = null;
+      for (const entry of localUnsynced) {
+        const res = await syncLocalDebriefToCloud(entry);
+        if (!res.ok) {
+          remaining.push(entry);
+          lastError = res.error ?? "Could not sync one or more debriefs.";
+        }
+      }
+      persistHistory(remaining);
+      if (!mountedRef.current) return;
+      setLocalUnsynced(remaining);
+      if (remaining.length > 0 && lastError) {
+        setSyncError(lastError);
+      }
+      await loadSessions();
+    } finally {
+      if (mountedRef.current) {
+        setSyncingLocal(false);
+      }
+    }
+  };
 
   const select = (id: string) => {
     setSelectedId(id);
@@ -91,6 +137,7 @@ export default function History() {
       if (!ok) return;
     }
     persistHistory([]);
+    setLocalUnsynced([]);
     setItems([]);
     setSelectedId(null);
     window.history.replaceState(null, "", "/history");
@@ -114,7 +161,43 @@ export default function History() {
         )}
       </header>
 
-      {items !== null && list.length === 0 ? (
+      {signedIn && localUnsynced.length > 0 && !localBannerDismissed && (
+        <div className="small-print save-notice" role="status">
+          <span>
+            You have {localUnsynced.length} debrief{localUnsynced.length === 1 ? "" : "s"} saved
+            only in this browser.
+            {syncError ? ` ${syncError}` : ""}
+          </span>{" "}
+          <button
+            type="button"
+            className="st-text-btn"
+            onClick={syncAllLocalToCloud}
+            disabled={syncingLocal}
+          >
+            {syncingLocal ? "Syncing…" : "Sync to account"}
+          </button>{" "}
+          <button
+            type="button"
+            className="st-text-btn"
+            onClick={() => setLocalBannerDismissed(true)}
+            disabled={syncingLocal}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {loadError ? (
+        <section className="dash-start" role="alert">
+          <div>
+            <h2>Could not load your past debriefs</h2>
+            <p>{loadError}</p>
+          </div>
+          <button type="button" className="btn btn-solid" onClick={() => void loadSessions()}>
+            Try again
+          </button>
+        </section>
+      ) : items !== null && list.length === 0 ? (
         <section className="dash-start">
           <div>
             <h2>No debriefs yet</h2>

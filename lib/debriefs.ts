@@ -1,6 +1,7 @@
 "use client";
 
 import type { VideoInterviewerReview } from "@/components/video-coach-camera";
+import { createClient } from "@/lib/supabase/client";
 
 /** One concrete mistake: the exact words, bulleted issues, and bulleted solutions. */
 export interface FeedbackIssue {
@@ -164,6 +165,48 @@ export interface CloudSaveResult {
   error?: string;
 }
 
+export type CloudHistoryResult =
+  | { status: "ok"; items: SavedDebrief[] }
+  | { status: "unauthenticated" }
+  | { status: "error"; error: string };
+
+/**
+ * Strip transient/high-volume fields (`audio.details`, `audio.summary`,
+ * `audio.alerts`, duplicated `debrief.per_question`) so POST /api/sessions
+ * stays compact and never trips the 1 MB limit.
+ */
+function compactSummaryForCloud(summary: SessionSummary) {
+  return {
+    debrief: summary.debrief
+      ? {
+          overall_impression: summary.debrief.overall_impression,
+          strengths: summary.debrief.strengths,
+          priorities: summary.debrief.priorities,
+        }
+      : null,
+    audio: summary.audio
+      ? {
+          session_score: summary.audio.session_score ?? null,
+          latest_metrics: summary.audio.latest_metrics ?? null,
+          transcript_text: summary.audio.transcript_text,
+        }
+      : null,
+    review: summary.review ?? null,
+  };
+}
+
+/** Attempt one Supabase session refresh when an API call returns 401. */
+async function tryRefreshBrowserSession(): Promise<boolean> {
+  if (!isAuthConfigured() || typeof window === "undefined") return false;
+  try {
+    const supabase = createClient();
+    const { data, error } = await supabase.auth.refreshSession();
+    return Boolean(!error && data.session);
+  } catch {
+    return false;
+  }
+}
+
 /** POST a finished session to /api/sessions (signed-in users only). */
 export async function saveSessionToCloud(
   role: string,
@@ -173,25 +216,41 @@ export async function saveSessionToCloud(
   turns: Array<Record<string, unknown>>,
   summary: SessionSummary
 ): Promise<CloudSaveResult> {
-  try {
-    const res = await fetch("/api/sessions", {
+  const safeDurationMs = Number.isFinite(durationMs)
+    ? Math.max(0, Math.round(durationMs))
+    : undefined;
+  const body = JSON.stringify({
+    role,
+    mode,
+    voice_id: voiceId || undefined,
+    duration_ms: safeDurationMs,
+    turns,
+    summary: compactSummaryForCloud(summary),
+  });
+
+  const postOnce = () =>
+    fetch("/api/sessions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        role,
-        mode,
-        voice_id: voiceId || undefined,
-        duration_ms: durationMs,
-        turns,
-        summary,
-      }),
+      body,
     });
-    const data = await res.json();
+
+  try {
+    let res = await postOnce();
+    if (res.status === 401 && (await tryRefreshBrowserSession())) {
+      res = await postOnce();
+    }
+    const data = await res.json().catch(() => null);
     if (!res.ok || !data?.ok) {
       return {
         ok: false,
         unauthorized: res.status === 401,
-        error: data?.error ?? "Could not save the session.",
+        error:
+          typeof data?.error === "string"
+            ? data.error
+            : res.status === 413
+              ? "Session is too large to save."
+              : "Could not save the session.",
       };
     }
     return { ok: true, id: data.id };
@@ -257,17 +316,74 @@ export function mapCloudSessionsToDebriefs(sessions: unknown[]): SavedDebrief[] 
     });
 }
 
+/**
+ * Fetch the signed-in user's session history with explicit auth & error states
+ * so callers never confuse a 500 or network failure with an empty history.
+ */
+export async function fetchCloudHistory(): Promise<CloudHistoryResult> {
+  try {
+    let res = await fetch("/api/sessions", { cache: "no-store" });
+    if (res.status === 401 && (await tryRefreshBrowserSession())) {
+      res = await fetch("/api/sessions", { cache: "no-store" });
+    }
+    if (res.status === 401) {
+      return { status: "unauthenticated" };
+    }
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.ok) {
+      return {
+        status: "error",
+        error:
+          typeof data?.error === "string"
+            ? data.error
+            : "Could not load your saved sessions.",
+      };
+    }
+    const sessions = Array.isArray(data.sessions) ? data.sessions : [];
+    return { status: "ok", items: mapCloudSessionsToDebriefs(sessions) };
+  } catch {
+    return {
+      status: "error",
+      error: "Could not reach the server to load your sessions.",
+    };
+  }
+}
+
 /** GET the signed-in user's session history from the database. */
 export async function loadHistoryFromCloud(): Promise<SavedDebrief[]> {
-  try {
-    const res = await fetch("/api/sessions", { cache: "no-store" });
-    if (!res.ok) return [];
-    const data = await res.json();
-    const sessions = Array.isArray(data?.sessions) ? data.sessions : [];
-    return mapCloudSessionsToDebriefs(sessions);
-  } catch {
-    return [];
-  }
+  const result = await fetchCloudHistory();
+  return result.status === "ok" ? result.items : [];
+}
+
+/** Upload a browser-only `SavedDebrief` entry to the signed-in user's account. */
+export async function syncLocalDebriefToCloud(entry: SavedDebrief): Promise<CloudSaveResult> {
+  const mode: "adaptive" | "free" =
+    entry.summary.debrief?.session_mode === "free" ? "free" : "adaptive";
+  const perQ = entry.summary.debrief?.per_question ?? [];
+  const turns: Array<Record<string, unknown>> = perQ.map((qItem) => ({
+    question: qItem.question,
+    answer_text: qItem.answer_text ?? "",
+    followup_question: qItem.followup_question ?? null,
+    followup_answer: qItem.followup_answer ?? null,
+    followups: qItem.followups ?? [],
+    tags: qItem.tags ?? [],
+    delivery: null,
+    feedback: {
+      what_worked: qItem.what_worked ?? "",
+      what_was_missing: qItem.what_was_missing ?? "",
+      stronger_rewrite: qItem.stronger_rewrite ?? "",
+      issues: qItem.issues ?? [],
+    },
+  }));
+  const fallbackRole = mode === "free" ? "Free practice" : "Practice interview";
+  return saveSessionToCloud(
+    entry.role?.trim() || fallbackRole,
+    mode,
+    "",
+    0,
+    turns,
+    entry.summary
+  );
 }
 
 /** DELETE one session by id (signed-in users only). */

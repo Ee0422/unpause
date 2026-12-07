@@ -9,12 +9,14 @@ import {
   MAX_SAVED_DEBRIEFS,
   ROOM_EXIT_REQUEST_EVENT,
   ROOM_PHASE_EVENT,
+  fetchCloudHistory,
   fmtDateLabel,
   isAuthConfigured,
   loadHistory,
   persistHistory,
   saveSessionToCloud,
   type AudioDeliveryDetails,
+  type DebriefQuestionItem,
   type FeedbackIssue,
   type LiveCameraStats,
   type LiveMetricsSnapshot,
@@ -288,9 +290,22 @@ export default function PracticeRoom() {
   const [turnStage, setTurnStage] = useState<TurnStage>("answering");
   const [turnFeedback, setTurnFeedback] = useState<TurnFeedback | null>(null);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
+  const [canRetrySave, setCanRetrySave] = useState(false);
+  const [retryingSave, setRetryingSave] = useState(false);
   // Completed turns of the current session, posted to /api/sessions on finish.
   const completedTurnsRef = useRef<Array<Record<string, unknown>>>([]);
   const sessionStartRef = useRef<number>(0);
+  const finishingRef = useRef(false);
+  const audioStateRef = useRef<AudioStateResponse | null>(null);
+  const pendingCloudSaveRef = useRef<{
+    role: string;
+    mode: "adaptive" | "free";
+    voiceId: string;
+    durationMs: number;
+    turns: Array<Record<string, unknown>>;
+    summary: SessionSummary;
+    localId: string;
+  } | null>(null);
   const [turnDelivery, setTurnDelivery] = useState<TurnDelivery | null>(null);
   const turnDeliveryRef = useRef<TurnDelivery | null>(null);
 
@@ -325,6 +340,7 @@ export default function PracticeRoom() {
   sessionIdRef.current = sessionId;
   voiceIdRef.current = voiceId;
   questionsRef.current = questions;
+  audioStateRef.current = audioState;
 
   const stopTimer = useCallback(() => {
     if (timerRef.current) {
@@ -420,7 +436,18 @@ export default function PracticeRoom() {
       }
     } catch {}
 
-    setSavedDebriefs(loadHistory());
+    if (isAuthConfigured()) {
+      void fetchCloudHistory().then((res) => {
+        if (!mountedRef.current) return;
+        if (res.status === "ok") {
+          setSavedDebriefs(res.items);
+        } else if (res.status === "unauthenticated") {
+          setSavedDebriefs(loadHistory());
+        }
+      });
+    } else {
+      setSavedDebriefs(loadHistory());
+    }
 
     const queued = consumeRetryQueue();
     if (queued && queued.questions.length > 0) {
@@ -452,7 +479,7 @@ export default function PracticeRoom() {
       stopTimer();
       player.stop();
       mic.stop();
-      if (phaseRef.current === "live") {
+      if (phaseRef.current === "live" && !finishingRef.current) {
         fetch("/api/video-coach/session-end", {
           method: "POST",
           headers: {
@@ -681,6 +708,9 @@ export default function PracticeRoom() {
   const beginInterview = async () => {
     if (starting) return;
     setStartError(null);
+    setSaveNotice(null);
+    pendingCloudSaveRef.current = null;
+    setCanRetrySave(false);
     setStarting(true);
     setPrepStep("mic");
     setPrepTipIndex((prev) => (prev + 1) % PREP_TIPS.length);
@@ -950,12 +980,16 @@ export default function PracticeRoom() {
   const finishSession = useCallback(
     async (opts?: { stayOnReview?: boolean }) => {
       const stayOnReview = opts?.stayOnReview ?? true;
-      if (finishing || phaseRef.current !== "live") return;
+      if (finishingRef.current || finishing || phaseRef.current !== "live") return;
+      finishingRef.current = true;
       turnTokenRef.current += 1;
       stopTimer();
       playerRef.current?.stop();
       micRef.current?.stop();
       setFinishing(true);
+      setSaveNotice(null);
+      pendingCloudSaveRef.current = null;
+      setCanRetrySave(false);
       setWrapStep("saving");
       const tScore = setTimeout(() => {
         if (mountedRef.current) setWrapStep("scoring");
@@ -963,21 +997,84 @@ export default function PracticeRoom() {
       const tWrite = setTimeout(() => {
         if (mountedRef.current) setWrapStep("writing");
       }, 2200);
-      try {
-        const res = await fetch("/api/video-coach/session-end", {
-          method: "POST",
-          headers: { "X-Session-Id": sessionIdRef.current },
+
+      const buildFallbackSummaryFromTurns = (): SessionSummary | null => {
+        const captured = completedTurnsRef.current;
+        if (captured.length === 0) return null;
+        const curAudio = audioStateRef.current;
+        const perQuestion: DebriefQuestionItem[] = captured.map((c) => {
+          const fb =
+            c.feedback && typeof c.feedback === "object"
+              ? (c.feedback as Record<string, unknown>)
+              : {};
+          return {
+            question: String(c.question ?? ""),
+            answer_text: typeof c.answer_text === "string" ? c.answer_text : "",
+            followup_question:
+              typeof c.followup_question === "string" ? c.followup_question : undefined,
+            tags: [],
+            issues: Array.isArray(fb.issues) ? (fb.issues as FeedbackIssue[]) : [],
+            what_worked: typeof fb.what_worked === "string" ? fb.what_worked : "",
+            what_was_missing: typeof fb.to_sharpen === "string" ? fb.to_sharpen : "",
+            stronger_rewrite: "",
+          };
         });
-        const data = await res.json();
+        return {
+          debrief: {
+            session_mode: mode,
+            overall_impression:
+              "Your answers were captured, though the interview service timed out while writing the full debrief.",
+            strengths: [],
+            priorities: [],
+            per_question: perQuestion,
+          },
+          audio: curAudio
+            ? {
+                session_score: curAudio.session_score ?? null,
+                latest_metrics: curAudio.metrics ?? null,
+                details: curAudio.details ?? null,
+                transcript_text: curAudio.transcript?.text,
+                word_count: curAudio.transcript?.word_count,
+              }
+            : null,
+          review: null,
+        };
+      };
+
+      try {
+        let nextSummary: SessionSummary | null = null;
+        let sessionEndFailed = false;
+        try {
+          const res = await fetch("/api/video-coach/session-end", {
+            method: "POST",
+            headers: { "X-Session-Id": sessionIdRef.current },
+          });
+          const data = await res.json().catch(() => null);
+          if (res.ok && data?.ok) {
+            nextSummary = {
+              debrief: data.debrief
+                ? { ...data.debrief, session_mode: data.debrief.session_mode ?? mode }
+                : null,
+              audio: data.audio ?? null,
+              review: data.review ?? null,
+            };
+          } else {
+            sessionEndFailed = true;
+            nextSummary = buildFallbackSummaryFromTurns();
+          }
+        } catch {
+          sessionEndFailed = true;
+          nextSummary = buildFallbackSummaryFromTurns();
+        }
         clearTimeout(tScore);
         clearTimeout(tWrite);
-        if (data?.ok) {
-          const nextSummary: SessionSummary = {
-            debrief: data.debrief ? { ...data.debrief, session_mode: data.debrief.session_mode ?? mode } : null,
-            audio: data.audio ?? null,
-            review: data.review ?? null,
-          };
+
+        if (nextSummary) {
           setSummary(nextSummary);
+          const sessionRole =
+            role.trim() || (mode === "free" ? "Free practice" : "Practice interview");
+          const durationMs =
+            sessionStartRef.current > 0 ? Math.max(0, Date.now() - sessionStartRef.current) : 0;
 
           if (isAuthConfigured()) {
             // Signed in (or config present): persist to the database.
@@ -1008,12 +1105,21 @@ export default function PracticeRoom() {
                   })
                 : completedTurnsRef.current;
 
-            if (turnsToSave.length > 0) {
+            const hasSummaryContent = Boolean(
+              (typeof nextSummary.debrief?.overall_impression === "string" &&
+                nextSummary.debrief.overall_impression.trim().length > 0) ||
+                (typeof nextSummary.audio?.transcript_text === "string" &&
+                  nextSummary.audio.transcript_text.trim().length > 0) ||
+                nextSummary.audio?.session_score ||
+                nextSummary.review
+            );
+
+            if (turnsToSave.length > 0 || hasSummaryContent) {
               const saveRes = await saveSessionToCloud(
-                role.trim() || (mode === "free" ? "Free practice" : "Practice interview"),
+                sessionRole,
                 mode,
                 voiceIdRef.current,
-                Date.now() - sessionStartRef.current,
+                durationMs,
                 turnsToSave,
                 nextSummary
               );
@@ -1021,16 +1127,21 @@ export default function PracticeRoom() {
                 const entry: SavedDebrief = {
                   id: saveRes.id,
                   createdAt: new Date().toISOString(),
-                  role: role.trim() || (mode === "free" ? "Free practice" : "Practice interview"),
+                  role: sessionRole,
                   summary: nextSummary,
                 };
                 setSavedDebriefs((prev) => [entry, ...prev]);
                 setActiveSavedId(entry.id);
+                if (sessionEndFailed && mountedRef.current) {
+                  setSaveNotice(
+                    "Your answers were saved, though the full AI debrief timed out."
+                  );
+                }
               } else if (saveRes.unauthorized) {
                 const entry: SavedDebrief = {
                   id: `${Date.now()}`,
                   createdAt: new Date().toISOString(),
-                  role: role.trim() || (mode === "free" ? "Free practice" : "Practice interview"),
+                  role: sessionRole,
                   summary: nextSummary,
                 };
                 const updated = [entry, ...loadHistory()].slice(0, MAX_SAVED_DEBRIEFS);
@@ -1042,16 +1153,43 @@ export default function PracticeRoom() {
                     "Saved in this browser · Sign in anytime to sync debriefs to your account."
                   );
                 }
-              } else if (mountedRef.current) {
-                setSaveNotice(saveRes.error ?? "Could not save this session.");
+              } else {
+                const localId = `local_${Date.now()}`;
+                const backupEntry: SavedDebrief = {
+                  id: localId,
+                  createdAt: new Date().toISOString(),
+                  role: sessionRole,
+                  summary: nextSummary,
+                };
+                const updated = [backupEntry, ...loadHistory()].slice(0, MAX_SAVED_DEBRIEFS);
+                persistHistory(updated);
+                setSavedDebriefs((prev) => [backupEntry, ...prev]);
+                setActiveSavedId(localId);
+                pendingCloudSaveRef.current = {
+                  role: sessionRole,
+                  mode,
+                  voiceId: voiceIdRef.current,
+                  durationMs,
+                  turns: turnsToSave,
+                  summary: nextSummary,
+                  localId,
+                };
+                if (mountedRef.current) {
+                  setCanRetrySave(true);
+                  setSaveNotice(
+                    `${saveRes.error ?? "Could not save this session to your account."} A backup was saved in this browser.`
+                  );
+                }
               }
+            } else if (mountedRef.current) {
+              setSaveNotice("No spoken answers were recorded, so this session was not saved.");
             }
           } else {
             // Local mode without Supabase: preserve localStorage debrief history.
             const entry: SavedDebrief = {
               id: `${Date.now()}`,
               createdAt: new Date().toISOString(),
-              role: role.trim() || (mode === "free" ? "Free practice" : "Practice interview"),
+              role: sessionRole,
               summary: nextSummary,
             };
             setSavedDebriefs((prev) => {
@@ -1060,8 +1198,18 @@ export default function PracticeRoom() {
               return updated;
             });
             setActiveSavedId(entry.id);
+            if (sessionEndFailed && mountedRef.current) {
+              setSaveNotice(
+                "Your answers were saved locally, though the full AI debrief timed out."
+              );
+            }
           }
+        } else if (sessionEndFailed && mountedRef.current) {
+          setSaveNotice(
+            "The interview service did not respond in time, and no completed answers were available to save."
+          );
         }
+
         if (stayOnReview && mountedRef.current) {
           setWrapStep("ready");
           await new Promise<void>((resolve) => setTimeout(resolve, 220));
@@ -1073,6 +1221,7 @@ export default function PracticeRoom() {
         clearTimeout(tWrite);
         setWrapStep(null);
         setFinishing(false);
+        finishingRef.current = false;
         if (stayOnReview) {
           phaseRef.current = "review";
           setPhase("review");
@@ -1084,6 +1233,49 @@ export default function PracticeRoom() {
     },
     [finishing, mode, role, stopTimer]
   );
+
+  const retryCloudSave = useCallback(async () => {
+    const pending = pendingCloudSaveRef.current;
+    if (!pending || retryingSave) return;
+    setRetryingSave(true);
+    try {
+      const saveRes = await saveSessionToCloud(
+        pending.role,
+        pending.mode,
+        pending.voiceId,
+        pending.durationMs,
+        pending.turns,
+        pending.summary
+      );
+      if (!mountedRef.current) return;
+      if (saveRes.ok && saveRes.id) {
+        const remainingLocal = loadHistory().filter((d) => d.id !== pending.localId);
+        persistHistory(remainingLocal);
+        pendingCloudSaveRef.current = null;
+        setCanRetrySave(false);
+        const cloudEntry: SavedDebrief = {
+          id: saveRes.id,
+          createdAt: new Date().toISOString(),
+          role: pending.role,
+          summary: pending.summary,
+        };
+        setSavedDebriefs((prev) => [
+          cloudEntry,
+          ...prev.filter((d) => d.id !== pending.localId),
+        ]);
+        setActiveSavedId(saveRes.id);
+        setSaveNotice("Saved to your account.");
+      } else {
+        setSaveNotice(
+          `${saveRes.error ?? "Could not save this session to your account."} Your backup is still saved in this browser.`
+        );
+      }
+    } finally {
+      if (mountedRef.current) {
+        setRetryingSave(false);
+      }
+    }
+  }, [retryingSave]);
 
   const finishAndDebrief = useCallback(() => {
     void finishSession({ stayOnReview: true });
@@ -1139,6 +1331,9 @@ export default function PracticeRoom() {
     setAudioState(null);
     setSummary(null);
     setActiveSavedId(null);
+    setSaveNotice(null);
+    pendingCloudSaveRef.current = null;
+    setCanRetrySave(false);
     setStartError(null);
     setPrepStep(null);
     setWrapStep(null);
@@ -2140,6 +2335,19 @@ export default function PracticeRoom() {
             {saveNotice && (
               <p className="small-print save-notice" role="status">
                 {saveNotice}
+                {canRetrySave && (
+                  <>
+                    {" "}
+                    <button
+                      type="button"
+                      className="st-text-btn"
+                      onClick={retryCloudSave}
+                      disabled={retryingSave}
+                    >
+                      {retryingSave ? "Retrying…" : "Retry save"}
+                    </button>
+                  </>
+                )}
               </p>
             )}
             <div className="st-turn-bar">

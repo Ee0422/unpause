@@ -139,7 +139,7 @@ export default function StudioSidebar() {
       setPendingHref(null);
       router.push(targetHref);
     };
-    const fallbackTimer = setTimeout(finishNav, 15000);
+    const fallbackTimer = setTimeout(finishNav, action === "save" ? 65000 : 5000);
     const wrappedDone = () => {
       clearTimeout(fallbackTimer);
       finishNav();
@@ -269,8 +269,9 @@ export default function StudioSidebar() {
                 </h2>
               </div>
               <p className="lede" style={{ fontSize: 15.5, marginBottom: 22 }}>
-                Do you want to save your debrief to Past debriefs before leaving, or discard this
-                session?
+                {exitingMode === "save"
+                  ? "Saving your debrief to Past debriefs — this can take up to 30 seconds…"
+                  : "Do you want to save your debrief to Past debriefs before leaving, or discard this session?"}
               </p>
               <div className="button-row" style={{ flexWrap: "wrap", gap: 10 }}>
                 <button
