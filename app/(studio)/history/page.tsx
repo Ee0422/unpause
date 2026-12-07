@@ -45,7 +45,7 @@ export default function History() {
     const res = await fetchCloudHistory();
     if (!mountedRef.current) return;
 
-    if (res.status === "unauthenticated") {
+    if (res.status === "unauthenticated" || res.status === "local_fallback") {
       setSignedIn(false);
       setLocalUnsynced([]);
       const list = loadHistory();

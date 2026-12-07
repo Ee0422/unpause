@@ -162,12 +162,14 @@ export interface CloudSaveResult {
   ok: boolean;
   id?: string;
   unauthorized?: boolean;
+  schemaUnavailable?: boolean;
   error?: string;
 }
 
 export type CloudHistoryResult =
   | { status: "ok"; items: SavedDebrief[] }
   | { status: "unauthenticated" }
+  | { status: "local_fallback" }
   | { status: "error"; error: string };
 
 /**
@@ -242,6 +244,16 @@ export async function saveSessionToCloud(
     }
     const data = await res.json().catch(() => null);
     if (!res.ok || !data?.ok) {
+      if (res.status === 503 && data?.code === "SCHEMA_MISSING") {
+        return {
+          ok: false,
+          schemaUnavailable: true,
+          error:
+            typeof data?.error === "string"
+              ? data.error
+              : "Cloud storage is not initialized yet.",
+        };
+      }
       return {
         ok: false,
         unauthorized: res.status === 401,
@@ -330,6 +342,9 @@ export async function fetchCloudHistory(): Promise<CloudHistoryResult> {
       return { status: "unauthenticated" };
     }
     const data = await res.json().catch(() => null);
+    if (res.status === 503 && data?.code === "SCHEMA_MISSING") {
+      return { status: "local_fallback" };
+    }
     if (!res.ok || !data?.ok) {
       return {
         status: "error",

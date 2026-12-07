@@ -34,6 +34,22 @@ interface SessionPayload {
 
 const NO_STORE_HEADERS = { "Cache-Control": "private, no-store" };
 
+function isMissingSchemaError(
+  err: { code?: string | null; message?: string | null } | null | undefined
+): boolean {
+  if (!err) return false;
+  if (err.code === "PGRST205" || err.code === "42P01") return true;
+  const msg = (err.message ?? "").toLowerCase();
+  return msg.includes("could not find the table") || msg.includes("does not exist");
+}
+
+function schemaMissingResponse() {
+  return Response.json(
+    { error: "Cloud session tables are not initialized yet.", code: "SCHEMA_MISSING" },
+    { status: 503, headers: NO_STORE_HEADERS }
+  );
+}
+
 async function requireUser() {
   const supabase = await createClient();
   const {
@@ -64,6 +80,7 @@ export async function GET() {
 
   if (error) {
     console.error("GET /api/sessions failed:", error);
+    if (isMissingSchemaError(error)) return schemaMissingResponse();
     return Response.json(
       { error: "Could not load your sessions." },
       { status: 500, headers: NO_STORE_HEADERS }
@@ -160,6 +177,7 @@ export async function POST(request: Request) {
 
   if (sessionError || !sessionRow) {
     console.error("POST /api/sessions session insert failed:", sessionError);
+    if (isMissingSchemaError(sessionError)) return schemaMissingResponse();
     return Response.json(
       { error: "Could not save this session." },
       { status: 500, headers: NO_STORE_HEADERS }
@@ -188,6 +206,7 @@ export async function POST(request: Request) {
     if (turnsError) {
       console.error("POST /api/sessions turns insert failed:", turnsError);
       await supabase.from("interview_sessions").delete().eq("id", sessionId);
+      if (isMissingSchemaError(turnsError)) return schemaMissingResponse();
       return Response.json(
         { error: "Could not save this session." },
         { status: 500, headers: NO_STORE_HEADERS }
@@ -215,6 +234,7 @@ export async function POST(request: Request) {
   if (debriefError) {
     console.error("POST /api/sessions debrief insert failed:", debriefError);
     await supabase.from("interview_sessions").delete().eq("id", sessionId);
+    if (isMissingSchemaError(debriefError)) return schemaMissingResponse();
     return Response.json(
       { error: "Could not save this session." },
       { status: 500, headers: NO_STORE_HEADERS }
@@ -233,6 +253,7 @@ export async function DELETE() {
   const { error } = await supabase.from("interview_sessions").delete().eq("user_id", user.id);
   if (error) {
     console.error("DELETE /api/sessions failed:", error);
+    if (isMissingSchemaError(error)) return schemaMissingResponse();
     return Response.json(
       { error: "Could not delete your sessions." },
       { status: 500, headers: NO_STORE_HEADERS }

@@ -46,7 +46,7 @@ export default function Dashboard() {
     }
     const res = await fetchCloudHistory();
     if (!mountedRef.current) return;
-    if (res.status === "unauthenticated") {
+    if (res.status === "unauthenticated" || res.status === "local_fallback") {
       setHistory(loadHistory());
       return;
     }

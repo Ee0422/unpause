@@ -441,7 +441,7 @@ export default function PracticeRoom() {
         if (!mountedRef.current) return;
         if (res.status === "ok") {
           setSavedDebriefs(res.items);
-        } else if (res.status === "unauthenticated") {
+        } else if (res.status === "unauthenticated" || res.status === "local_fallback") {
           setSavedDebriefs(loadHistory());
         }
       });
@@ -1151,6 +1151,24 @@ export default function PracticeRoom() {
                 if (mountedRef.current) {
                   setSaveNotice(
                     "Saved in this browser · Sign in anytime to sync debriefs to your account."
+                  );
+                }
+              } else if (saveRes.schemaUnavailable) {
+                const entry: SavedDebrief = {
+                  id: `${Date.now()}`,
+                  createdAt: new Date().toISOString(),
+                  role: sessionRole,
+                  summary: nextSummary,
+                };
+                const updated = [entry, ...loadHistory()].slice(0, MAX_SAVED_DEBRIEFS);
+                persistHistory(updated);
+                setSavedDebriefs(updated);
+                setActiveSavedId(entry.id);
+                if (mountedRef.current) {
+                  setSaveNotice(
+                    sessionEndFailed
+                      ? "Your answers were saved in this browser, though the full AI debrief timed out."
+                      : "Saved in this browser."
                   );
                 }
               } else {
