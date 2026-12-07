@@ -580,8 +580,14 @@ class CoachingPolicy:
             self._pending = None
             return None
 
-        if not is_speech and self._continuous_silence_ms >= self.natural_gap_ms:
-            return self._deliver_pending(t_ms=t_ms, tts=tts)
+        if not is_speech:
+            required_gap_ms = (
+                max(self.natural_gap_ms, 800)
+                if self._pending.reason_code == "fluency_long_pause"
+                else self.natural_gap_ms
+            )
+            if self._continuous_silence_ms >= required_gap_ms:
+                return self._deliver_pending(t_ms=t_ms, tts=tts)
 
         if self._pending.reason_code == "pace_too_fast":
             if pending_age_ms >= self.pace_soft_override_ms:

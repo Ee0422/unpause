@@ -510,16 +510,20 @@ export default function PracticeRoom() {
 
   // Speak queued delivery cues through the exact same unified voice player.
   useEffect(() => {
-    if (phase !== "live" || turnStage !== "answering" || !spokenDeliveryCues) return;
+    if (phase !== "live") return;
     const queue = audioState?.spoken_cues_queue;
     if (!queue || queue.length === 0) return;
     const newest = queue[queue.length - 1];
-    if (newest && newest.id > lastSpokenCueIdRef.current) {
+    if (!newest || newest.id <= lastSpokenCueIdRef.current) return;
+    if (turnStage !== "answering" || !spokenDeliveryCues) {
+      // Advance past stale pre-turn / between-turn cue IDs so they never replay when answering starts.
       lastSpokenCueIdRef.current = newest.id;
-      playerRef.current?.speak(newest.text, voiceIdRef.current, sessionIdRef.current, {
-        interrupt: cueTiming === "immediate",
-      });
+      return;
     }
+    lastSpokenCueIdRef.current = newest.id;
+    playerRef.current?.speak(newest.text, voiceIdRef.current, sessionIdRef.current, {
+      interrupt: cueTiming === "immediate",
+    });
   }, [audioState?.spoken_cues_queue, phase, turnStage, spokenDeliveryCues, cueTiming]);
 
   const handleVoiceChange = (nextVoice: string) => {

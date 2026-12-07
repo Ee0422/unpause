@@ -81,6 +81,23 @@ class _ConfigurableCoachingPolicy(CoachingPolicy):
     def __init__(self, *args: Any, interrupt_immediately: bool = False, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.interrupt_immediately = bool(interrupt_immediately)
+        self._turn_active = True
+
+    def set_turn_active(self, active: bool) -> None:
+        """Enable or pause coaching triggers across turn-end STT flushes and between turns."""
+        self._turn_active = bool(active)
+        if not self._turn_active and self._pending is not None and self._pending.reason_code == "fluency_long_pause":
+            self._pending = None
+
+    def on_dsp_tick(self, *args: Any, **kwargs: Any) -> Any:
+        if not self._turn_active:
+            return None
+        return super().on_dsp_tick(*args, **kwargs)
+
+    def on_hop(self, *args: Any, **kwargs: Any) -> Any:
+        if not self._turn_active:
+            return None
+        return super().on_hop(*args, **kwargs)
 
     def on_vad_frame(
         self,
@@ -90,6 +107,8 @@ class _ConfigurableCoachingPolicy(CoachingPolicy):
         tts: Any = None,
     ) -> Any:
         if not self.interrupt_immediately:
+            if not self._turn_active:
+                return None
             return super().on_vad_frame(
                 t_ms=t_ms,
                 is_speech=is_speech,
@@ -103,7 +122,7 @@ class _ConfigurableCoachingPolicy(CoachingPolicy):
         else:
             self._continuous_silence_ms += int(frame_duration_ms)
 
-        if self._pending is None:
+        if not self._turn_active or self._pending is None:
             return None
 
         if (t_ms - self._pending.t_ms) > self.cue_ttl_ms:
@@ -111,13 +130,27 @@ class _ConfigurableCoachingPolicy(CoachingPolicy):
             self._pending = None
             return None
 
+        if self._pending.reason_code == "fluency_long_pause":
+            if is_speech or self._continuous_silence_ms < max(self.natural_gap_ms, 800):
+                return None
+
         return self._deliver_pending(t_ms=t_ms, tts=tts)
 
-    def on_turn_start(self) -> None:
-        """Clear prior question's pace streaks so a new answer starts fresh."""
+    def on_turn_start(self, existing_pauses: Any = ()) -> None:
+        """Clear prior question's pace & pause state so a new answer starts fresh."""
+        self._turn_active = True
         self._consecutive["pace"] = 0
         self._fail_history["pace"].clear()
-        if self._pending is not None and self._pending.dimension == "pace":
+        self._severe_pauses.clear()
+        for p in existing_pauses or ():
+            self._seen_pause_starts.add(int(getattr(p, "start_ms", 0)))
+        self._active_stall_triggered = False
+        self._active_second_pause_triggered = False
+        self._has_seen_speech = False
+        self._continuous_silence_ms = 0
+        if self._pending is not None and (
+            self._pending.dimension == "pace" or self._pending.reason_code == "fluency_long_pause"
+        ):
             self._pending = None
 
 
@@ -420,6 +453,10 @@ class BrowserQueueTTSBackend:
     def list_recent(self) -> list[dict[str, Any]]:
         with self._lock:
             return list(self._items)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
 
     def stop(self) -> None:
         self._is_speaking = False
@@ -943,10 +980,17 @@ class AudioSessionRunner:
         with self._lock:
             pipeline = self._pipeline
         if pipeline is not None:
+            if hasattr(pipeline.tts, "clear"):
+                pipeline.tts.clear()
+            if hasattr(pipeline.vad, "reset_turn_pause_state"):
+                pipeline.vad.reset_turn_pause_state()
             if hasattr(pipeline.analyzer, "set_turn_start"):
                 pipeline.analyzer.set_turn_start(turn_ms)
             if hasattr(pipeline.policy, "on_turn_start"):
-                pipeline.policy.on_turn_start()
+                try:
+                    pipeline.policy.on_turn_start(existing_pauses=getattr(pipeline.extractor, "pauses", ()))
+                except TypeError:
+                    pipeline.policy.on_turn_start()
 
     def speak_interviewer(self, text: str) -> bool:
         """Speak an interviewer question/follow-up aloud through HalfDuplexEchoGate."""
@@ -1134,6 +1178,8 @@ class AudioSessionRunner:
                 time.sleep(0.03)
             time.sleep(0.06)
         turn_audio_end_ms = int(pipeline.current_stream_ms())
+        if hasattr(pipeline.policy, "set_turn_active"):
+            pipeline.policy.set_turn_active(False)
         # Push ~2.2s of trailing silence in browser mode so ChunkedEnglishSTT crosses its
         # hop_ms (2000ms) + lookahead (500ms) cleanly without clipping the end of an answer.
         if src is not None:

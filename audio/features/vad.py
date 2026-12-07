@@ -175,7 +175,7 @@ class VoiceActivityDetector:
         hangover_frames: int = 2,
         min_pause_ms: int = 1200,
         energy_threshold_dbfs: float = -38.0,
-        silero_energy_floor_dbfs: float = -44.0,
+        silero_energy_floor_dbfs: float = -50.0,
     ) -> None:
         self.speech_threshold = float(speech_threshold)
         self.silence_threshold = float(silence_threshold)
@@ -210,6 +210,18 @@ class VoiceActivityDetector:
         self._completed_pauses: list[PauseInterval] = []
         self._consecutive_non_speech_frames = 0
         self._periodic_state_resets = 0
+
+    def reset_turn_pause_state(self) -> None:
+        """Reset live turn silence/speech state while keeping completed session pauses for debriefs."""
+        self._scorer.reset()
+        self._has_seen_speech = False
+        self._in_speech = False
+        self._speech_cand_count = 0
+        self._speech_cand_start_ms = None
+        self._silence_cand_count = 0
+        self._silence_cand_start_ms = None
+        self._silence_start_ms = None
+        self._consecutive_non_speech_frames = 0
 
     def process_frame(self, frame: AudioFrame) -> VadFrameResult:
         if frame.is_gated_tts:

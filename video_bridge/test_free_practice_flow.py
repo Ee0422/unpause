@@ -8,7 +8,10 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from audio.schemas import WordToken
+from audio.features.vad import PauseInterval
+from audio.feedback.echo_gate import HalfDuplexEchoGate
+from audio.feedback.tts import MockTTSBackend
+from audio.schemas import AcousticFeatures, WordToken
 from video.detectors import Baseline
 from video_bridge import interviewer, server
 from video_bridge import audio_runner
@@ -494,6 +497,56 @@ class FreePracticeFlowTests(unittest.TestCase):
                 {"wpm": 195},
             ),
         )
+
+    def test_8_configurable_policy_suppresses_pause_cue_during_speech_and_flush(self) -> None:
+        gate = HalfDuplexEchoGate(tail_guard_ms=400)
+        tts = MockTTSBackend(echo_gate=gate)
+        policy = audio_runner._ConfigurableCoachingPolicy(interrupt_immediately=True)
+
+        def _acoustic(t_ms: int, is_speech: bool, active_pause_ms: int = 0) -> AcousticFeatures:
+            return AcousticFeatures(
+                t_ms=t_ms,
+                window_ms=8000,
+                is_speech=is_speech,
+                speech_prob=0.9 if is_speech else 0.05,
+                rms_dbfs=-22.0 if is_speech else -70.0,
+                rms_std_dbfs=3.0,
+                rms_drop_db=1.0,
+                pitch_semitones=0.0 if is_speech else None,
+                pitch_std_semitones=2.0,
+                pitch_range_p90_p10_semitones=4.0,
+                active_pause_ms=active_pause_ms,
+                voiced_ratio=0.6,
+                voiced_frame_count=60,
+            )
+
+        policy.on_vad_frame(1000, is_speech=True, tts=tts)
+        ev = policy.on_dsp_tick(4200, _acoustic(4200, is_speech=False, active_pause_ms=3100))
+        self.assertIsNotNone(ev)
+
+        # Even in immediate mode, fluency_long_pause must not fire while user is talking or on a short <800ms breath.
+        for i in range(14):
+            self.assertIsNone(policy.on_vad_frame(4232 + i * 32, is_speech=True, tts=tts))
+        for i in range(12):
+            self.assertIsNone(policy.on_vad_frame(4680 + i * 32, is_speech=False, tts=tts))
+        self.assertEqual(len(tts.spoken_cues), 0)
+
+        # Synthetic silence during wait_for_stt_flush must not trigger pause cues and clears pending pause cue.
+        policy.set_turn_active(False)
+        self.assertIsNone(policy.pending_event)
+        self.assertIsNone(policy.on_dsp_tick(8000, _acoustic(8000, is_speech=False, active_pause_ms=3500)))
+
+        # New turn ignores prior-turn pauses and still catches a real stall when silent >= 800 ms.
+        policy.on_turn_start(existing_pauses=[PauseInterval(1000, 4200, 3200)])
+        policy.on_vad_frame(9000, is_speech=True, tts=tts)
+        for i in range(26):
+            policy.on_vad_frame(12000 + i * 32, is_speech=False, tts=tts)
+        ev2 = policy.on_dsp_tick(12800, _acoustic(12800, is_speech=False, active_pause_ms=3100))
+        self.assertIsNotNone(ev2)
+        delivered = policy.on_vad_frame(12832, is_speech=False, tts=tts)
+        self.assertIsNotNone(delivered)
+        assert delivered is not None
+        self.assertEqual(delivered.reason_code, "fluency_long_pause")
 
 
 if __name__ == "__main__":

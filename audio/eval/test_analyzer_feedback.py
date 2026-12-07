@@ -663,6 +663,40 @@ class TestStage3FeedbackPolicy(unittest.TestCase):
         self.assertTrue(self.gate.is_mic_muted(end_ms + 399))
         self.assertFalse(self.gate.is_mic_muted(end_ms + 400))
 
+    def test_long_pause_cue_cancels_on_speech_recovery_and_delivers_on_real_stall(self) -> None:
+        self.policy.on_vad_frame(3000, is_speech=True, tts=self.tts)
+        p1 = PauseInterval(start_ms=4000, end_ms=5650, duration_ms=1650)
+        p2 = PauseInterval(start_ms=9000, end_ms=10650, duration_ms=1650)
+        m = self.analyzer.evaluate(12000, _make_acoustic(12000), _make_transcript(12000), [p1, p2])
+        pending = self.policy.on_hop(m, recent_pauses=[p1, p2])
+        self.assertIsNotNone(pending)
+        assert pending is not None
+        self.assertEqual(pending.reason_code, "fluency_long_pause")
+
+        # Short 384 ms breath between phrases (< 800 ms) must not fire "Keep going."
+        for i in range(12):
+            self.assertIsNone(self.policy.on_vad_frame(12032 + i * 32, is_speech=False, tts=self.tts))
+
+        # Resuming speech also must never deliver "Keep going"; without another >=800ms pause, it expires cleanly at TTL.
+        for t in range(12416, 20200, 32):
+            self.assertIsNone(self.policy.on_vad_frame(t, is_speech=True, tts=self.tts))
+        self.assertIsNone(self.policy.pending_event)
+        self.assertEqual(len(self.tts.spoken_cues), 0)
+        self.assertEqual(len(self.policy.expired_events), 1)
+
+        # A real >= 3,000 ms silent stall still fires immediately.
+        for i in range(26):
+            self.policy.on_vad_frame(21000 + i * 32, is_speech=False, tts=self.tts)
+        stall_ev = self.policy.on_dsp_tick(
+            t_ms=21800,
+            acoustic=_make_acoustic(21800, is_speech=False, voiced_frame_count=20, active_pause_ms=3100),
+        )
+        self.assertIsNotNone(stall_ev)
+        delivered = self.policy.on_vad_frame(21832, is_speech=False, tts=self.tts)
+        self.assertIsNotNone(delivered)
+        assert delivered is not None
+        self.assertEqual(delivered.reason_code, "fluency_long_pause")
+
 
 if __name__ == "__main__":
     unittest.main()
