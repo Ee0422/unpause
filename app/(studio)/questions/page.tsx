@@ -171,7 +171,7 @@ export default function RetryQuestionsPage() {
       )}
 
       {items !== null && list.length === 0 ? (
-        <section className="dash-start">
+        <section className="dash-start" style={{ marginTop: 32 }}>
           <div>
             <h2>No saved questions yet</h2>
             <p>
