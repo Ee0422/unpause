@@ -2,143 +2,180 @@
 
 **Turn every pause into progress.**
 
-Unpause is a real-time training coach for high-pressure Q&A such as job interviews, thesis defenses and pitch Q&A. While you speak, it listens for the signals a transcript loses: long pauses, a voice that fades, sudden rushing, filler words and, optionally, facial expression. It then works out **why** you stumbled and helps you fix it on the spot.
+Unpause is a real-time, 1-on-1 spoken interview and Q&A practice coach for job interviews, thesis defenses, and pitch Q&A. While you answer out loud, it listens to your delivery (pauses, speaking pace, volume drops, filler words) and optionally watches camera presence (eye contact and facial tension), gives quick coaching and follow-up questions after each turn, and finishes with a structured hiring-manager debrief.
 
-> Built for the **YTL AI Lab Hackathon** (online).
+> Built for the **YTL AI Lab Hackathon**. Released under [PolyForm Noncommercial 1.0.0](LICENSE) — a self-practice tool for candidates, never for screening or evaluating other people.
 
 ---
 
-## The problem
+## Key Features
 
-Existing AI interview tools act like mock exams. They run a full 30-minute simulation and then hand you a long report full of numbers (words per minute, filler count) that few people read. Three things go wrong:
+- **Two Practice Formats:**
+  - **1-on-1 Interview (Adaptive):** Generates tailored questions from your target role, focus (`Mixed`, `Technical`, or `Behavioral`), and optional uploaded/pasted resume + key technical terms, followed by contextual follow-up questions.
+  - **Free Practice:** Start with an open pitch or story and get progressive follow-ups based on what you actually said.
+- **Spoken Interviewer & Live Notes:** Natural local TTS voices powered by **Kokoro-ONNX** (`Claire · Warm` default, plus `Michael`, `Emma`, `George`, or `Device voice`), live captions, and real-time **Live Notes** with filler highlights.
+- **Real-Time Acoustic & Delivery Coaching:** Streams 16 kHz browser mic audio to **Silero VAD** + **faster-whisper** (`base.en` default, with `tiny.en` / `small.en` options) and delivers optional mid-answer spoken cues (`Natural pause` or `Immediate interrupt`).
+- **Optional Camera Mirror & Live Face Analysis:** Uses **MediaPipe Face Landmarker** directly in your browser (with server JPEG fallback) to measure calibrated eye contact and facial tension without saving video.
+  - **Shortcut:** Press **`D`** (or click **`Press D: Face analysis`** on the video tile) during a live session to inspect real-time `smile` / `distress` / `neutral` and gaze readouts.
+  - **Pre-session Check Framing:** Optional lighting, framing, and attire check before you begin.
+- **Private Accounts & Saved History (Optional):** Sign in with **Google OAuth** or **email & password** via **Supabase** to save debriefs privately in PostgreSQL with Row-Level Security (`supabase/migrations/0001_init.sql`), or run locally without Supabase using browser `localStorage`.
 
-- **A mock exam isn't training.** Dropping someone into a long, high-pressure simulation makes them more flustered. Real improvement comes from short, targeted practice.
-- **Generic questions.** Static question banks don't match what real interviewers ask, and users don't know what to ask themselves.
-- **Report fatigue.** Raw metrics and long write-ups leave the user to work out "so what do I change?"
+---
 
-## Our approach: Detect → Analyze → Feedback
+## Architecture & Repository Layout
 
-| Step | What it does | Where it runs |
-|---|---|---|
-| **1. Detect** | Captures acoustic (and optional visual) anomalies every few milliseconds, measured against **your own baseline** | Locally, with no AI calls and no cost |
-| **2. Analyze** *(the core)* | Fuses signals with the transcript and context to find the **root cause**: a knowledge gap, a broken story transition, or just nerves | LLM, called **only when an anomaly is detected** |
-| **3. Feedback** | Tells you right after the sentence what happened and why, with a short nudge or a follow-up question. You can rewind about 20 seconds and answer again | UI |
-
-### Key ideas
-
-- **Personal baseline.** The first ~20 seconds is a natural warm-up question. During it Unpause silently learns your normal pace, volume and pause length, then keeps refining that baseline over time (a rolling average). All judgements are relative to *you*, so natural speaking speed, accent and microphone don't cause false alarms.
-- **No single signal decides.** A topic is flagged only when an acoustic anomaly **and** weak content appear together. A targeted follow-up question then verifies it: answer it well and the flag is cleared ("nervous, but you know it").
-- **Dual-speed real time.** Anomaly markers appear on the timeline instantly. The diagnosis arrives 1–2 seconds after you finish a sentence, so it never interrupts your thinking.
-- **Cost-aware.** Detection is free and local. The LLM receives only short transcript snippets plus a small anomaly summary, never raw audio. An anti-nag counter makes sure a single stumble doesn't trigger a popup.
-- **Adapts automatically.** Paste your résumé or topic (optional) and start talking. Unpause infers whether this is a technical deep-dive, business questioning or storytelling practice. No setup forms.
-- **Questions that grow from your answers.** Follow-ups target the exact words where you hesitated, so the toughest and most relevant questions come from your own experience.
-
-## Signals
-
-| Signal | Source | What it may indicate |
-|---|---|---|
-| Long / dense pauses | Audio (VAD) | Lost train of thought, knowledge gap |
-| Volume drop at end of sentence | Audio (RMS energy) | Low confidence |
-| Sudden speed-up | Audio (word timestamps) | Trying to rush past a weak point |
-| Filler words | Speech-to-text | Hesitation |
-| Pitch shift *(optional, relative only)* | Audio | Uncertainty, rising intonation |
-| Facial expression, gaze, head pose *(optional)* | Video (OpenCV + MediaPipe) | Stress, looking away, discomfort |
-
-## Modes
-
-The modules are independent. Unpause uses whatever input is available:
-
-- **Audio-only mode.** Microphone or audio file. Works for daily practice: presentations, calls, voice notes.
-- **Audio + Video mode.** Adds the facial-expression module as extra evidence. When voice and face change together on the same topic, confidence goes up.
-
-If the video module is unavailable, the system still runs fully in audio-only mode.
-
-## Architecture
-
-```
-mic / video ──┬─> audio/   (DSP: pause, RMS, rate, baseline)   ──> audio_features.json ─┐
-              ├─> stt/     (speech-to-text, word timestamps)   ──> transcript.json ─────┤
-              └─> video/   (OpenCV facial expression, optional) ──> video_features.json ─┤
-                                                                                          v
-                                       ai/  (fusion + root-cause analysis + follow-up) ──> diagnosis.json
-                                                                                          v
-                                       app/ (live timeline, feedback, rewind)
+```text
+Browser (Next.js App Router — app/, components/, lib/)
+  ├── Mic (16 kHz PCM) & Webcam (in-browser MediaPipe landmarks)
+  ├── /api/video-coach/* ──> Python FastAPI Backend (video_bridge/server.py)
+  │                             ├── audio/        (VAD, DSP, rolling metrics, policy)
+  │                             ├── video/        (gaze, expression, outfit/framing)
+  │                             ├── ai/           (multimodal fusion diagnosis)
+  │                             ├── stt/          (speech-to-text helpers)
+  │                             └── video_bridge/ (Kokoro TTS, Gemini interviewer, FastAPI)
+  └── /api/sessions* & /auth/* ──> Supabase Auth + PostgreSQL (supabase/migrations/0001_init.sql)
 ```
 
-Each module reads its input and writes **one JSON file**. Modules never import each other.
+| Folder | Role |
+|---|---|
+| `app/` | Next.js 16 App Router pages (marketing site, `/login`, `/signup`, `/dashboard`, `/practice`, `/questions`, `/history`, and `/api/*` routes) |
+| `components/` | Shared UI components (`video-coach-camera.tsx`, `debrief-view.tsx`, `delivery-details-drawer.tsx`, auth forms, chrome) |
+| `lib/` | Browser audio/TTS player (`browser-audio.ts`), in-browser MediaPipe (`browser-mediapipe.ts`), debrief helpers, Supabase clients |
+| `video_bridge/` | Isolated FastAPI backend (`server.py`, `audio_runner.py`, `interviewer.py`, `tts_engine.py`, `signals.py`, `review.py`) |
+| `audio/`, `video/`, `ai/`, `stt/` | Core signal-processing, computer vision, fusion, and STT modules |
+| `supabase/` | SQL migrations (`0001_init.sql`) for profiles, OAuth links, sessions, turns, debriefs, and RLS policies |
+| `scripts/` | Local PowerShell helper scripts (`start-video-bridge.ps1`) |
 
-### Shared data format
+---
 
-Every feature file is a list of time-stamped events (milliseconds from session start):
+## Getting Started (Local Development)
 
-```json
-[
-  { "t_ms": 12400, "type": "long_pause",  "value": 1240 },
-  { "t_ms": 13000, "type": "volume_drop", "value": -1.9 },
-  { "t_ms": 13200, "type": "look_away",   "value": 1.8, "source": "video" }
-]
-```
+### Prerequisites
+- **Node.js 18+** (with `npm`)
+- **Python 3.10–3.13**
+- **Git LFS** (`git lfs install`) for camera model weights (`video/models/face_landmarker.task` and `video/deepfashion2.onnx`)
 
-The analysis layer outputs ready-to-display feedback:
-
-```json
-{
-  "trigger_text": "we used that... cache sync mechanism",
-  "detected_signals": ["long_pause_1.1s", "rms_drop"],
-  "root_cause": "story_transition_gap",
-  "diagnosis": "Transition gap (not a knowledge gap)",
-  "should_interrupt_now": true,
-  "feedback": {
-    "nudge": "Say the conclusion first, then explain how it syncs.",
-    "follow_up_question": "Which step of the sync was hardest to handle?"
-  }
-}
-```
-
-## Repository structure
-
-```
-audio/    acoustic feature extraction and baseline
-stt/      speech-to-text with word-level timestamps
-video/    facial expression analysis (OpenCV), optional
-ai/       fusion, root-cause analysis, follow-up generation
-app/      user interface (Next.js)
-sample/   links to test recordings (large files live in shared Drive, not Git)
-```
-
-## Getting started
-
-> Setup instructions will be finalised during the hackathon.
-
+### 1. Clone & Pull Model Weights
 ```bash
 git clone https://github.com/Ee0422/unpause.git
 cd unpause
-pip install -r requirements.txt
-cp .env.example .env    # add your API keys here; never commit .env
+git lfs install
+git lfs pull
+```
 
-# Frontend (Next.js)
-cd app
+### 2. Install Python & Node Dependencies
+
+**Windows (PowerShell):**
+```powershell
+python -m venv .venv
+.\.venv\Scripts\pip.exe install -r video_bridge\requirements-bridge.txt
 npm install
+```
+
+**macOS / Linux:**
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r video_bridge/requirements-bridge.txt
+npm install
+```
+
+### 3. Configure Environment Variables
+Copy `.env.example` to `.env` (or `.env.local` for Next.js) — **never commit `.env` files**:
+
+```env
+# Python backend (video_bridge)
+GEMINI_API_KEY=                   # Optional: enables Gemini question planning, turn feedback & debriefs
+UNPAUSE_INTERNAL_TOKEN=           # Recommended in production: shared secret with Next.js proxy
+UNPAUSE_CORS_ORIGINS=http://localhost:3000
+UNPAUSE_WHISPER_MODEL=base.en
+
+# Next.js frontend
+VIDEO_BRIDGE_URL=http://127.0.0.1:8765
+VIDEO_BRIDGE_TOKEN=               # Must match UNPAUSE_INTERNAL_TOKEN if set
+
+# Supabase Auth & Database (optional — omit for local-only mode using localStorage)
+NEXT_PUBLIC_SUPABASE_URL=
+NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=
+```
+
+- **Without `GEMINI_API_KEY`:** The Practice Room still works offline using built-in fallback questions and local evaluation.
+- **With Supabase enabled:** Apply `supabase/migrations/0001_init.sql` in your Supabase SQL editor (or `supabase db push`) to create the RLS-protected tables and profile trigger, and configure Google OAuth redirect URL (`<your-origin>/auth/callback`) if using Google sign-in.
+
+### 4. Run Backend & Frontend (Two Terminals)
+
+**Terminal 1 — Python Backend (`video_bridge`):**
+- Windows (PowerShell):
+  ```powershell
+  .\scripts\start-video-bridge.ps1
+  ```
+- macOS / Linux:
+  ```bash
+  .venv/bin/python video_bridge/server.py
+  ```
+*(First startup caches quantized Kokoro voice weights in `video_bridge/.cache/` and Whisper `base.en` outside Git.)*
+
+**Terminal 2 — Next.js Web App (from repo root):**
+```bash
 npm run dev
 ```
 
-## Team workflow
+Open `http://localhost:3000` (or go straight to `http://localhost:3000/practice`) and allow microphone and optional camera permissions.
 
-- Use **GitHub Desktop**: *Fetch* before you start, then *Commit* and *Push* when done.
-- **Only edit your own folder.** This keeps merge conflicts close to zero.
-- If you change your JSON output format, tell the team first.
-- Never commit API keys or large video files.
+---
 
-## Privacy
+## Running Tests & Build Checks
 
-Detection runs locally. Raw audio and video are not sent to the LLM, only short transcript snippets and numeric anomaly summaries. Unpause is a **self-practice tool for candidates**. It is not designed or intended for screening or evaluating other people.
+```powershell
+# Python syntax & unit tests
+.\.venv\Scripts\python.exe -m py_compile video_bridge/server.py video_bridge/audio_runner.py
+.\.venv\Scripts\python.exe -m unittest video_bridge/test_video_coach_nudge_guard.py audio.eval.test_features audio.eval.test_analyzer_feedback
 
-## Roadmap
+# TypeScript & Next.js production build
+npx tsc --noEmit
+npm run build
+```
 
-- Pitch-based analysis tuned per speaker
-- Progress tracking across sessions
-- More scenarios: presentations, sales pitches, language speaking exams
+---
+
+## Docker & Cloud Deployment
+
+A root [`Dockerfile`](Dockerfile) builds the Python backend with `espeak-ng`, Git LFS weights, Kokoro, and Whisper pre-warmed:
+
+```bash
+docker build -t unpause-backend .
+docker run --rm -p 8765:8765 \
+  -e GEMINI_API_KEY=your_key_here \
+  -e UNPAUSE_INTERNAL_TOKEN=your_shared_secret \
+  unpause-backend
+```
+
+For public hosting:
+1. **Python Backend (`Dockerfile`):** Deploy to a persistent container host with **2 GB+ RAM** (Railway, Fly.io, Render, or a VPS). Set `GEMINI_API_KEY`, `UNPAUSE_INTERNAL_TOKEN`, and `UNPAUSE_CORS_ORIGINS`.
+2. **Next.js Frontend (Vercel / Node host):** Set `VIDEO_BRIDGE_URL`, `VIDEO_BRIDGE_TOKEN` (matching `UNPAUSE_INTERNAL_TOKEN`), and your `NEXT_PUBLIC_SUPABASE_*` variables.
+
+---
+
+## Privacy & Non-Screening Commitment
+
+- Raw microphone audio and camera video are processed live in memory / in browser and are **never recorded or saved**.
+- When AI coaching is enabled, only text transcripts and summary delivery metrics are sent to the Gemini API — never raw audio or video.
+- Saved debriefs in Supabase are isolated per user with Row-Level Security (`auth.uid() = user_id`), and users can delete individual sessions or all history at any time.
+- Unpause is strictly a **self-practice tool for candidates** — it is not built or licensed for screening, ranking, or evaluating other people.
+
+---
+
+## Credits & Third-Party Attributions
+
+Unpause relies on open-source software, open-weight models, and research datasets. Full license details and citations are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md):
+
+- **Speech & VAD:** [faster-whisper](https://github.com/SYSTRAN/faster-whisper) (MIT), [OpenAI Whisper](https://github.com/openai/whisper) (MIT), [Silero VAD](https://github.com/snakers4/silero-vad) (MIT), [webrtcvad](https://github.com/wiseman/py-webrtcvad) (BSD-3-Clause)
+- **Interviewer Voice (TTS):** [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (Apache-2.0), [kokoro-onnx](https://github.com/thewh1teagle/kokoro-onnx) (MIT), [eSpeak NG](https://github.com/espeak-ng/espeak-ng) (GPL-3.0)
+- **Vision & Framing Check:** [Google MediaPipe Face Landmarker](https://ai.google.dev/edge/mediapipe/solutions/vision/face_landmarker) (Apache-2.0), **DeepFashion2** (Ge et al., CVPR 2019 — non-commercial research use only), [`dumbtintin/yolov8n-deepfashion2`](https://huggingface.co/dumbtintin/yolov8n-deepfashion2), and [Ultralytics YOLOv8](https://github.com/ultralytics/ultralytics) (AGPL-3.0 fallback)
+- **AI, Web & Infra:** Google Gemini API, Next.js, React, FastAPI, Uvicorn, OpenCV, ONNX Runtime, Supabase, and Google Fonts (**Inter** & **Instrument Serif**, SIL OFL 1.1)
+- **Hackathon:** Originally built for the **YTL AI Lab Hackathon**.
+
+---
 
 ## License
 
-[PolyForm Noncommercial 1.0.0](LICENSE) — non-commercial use only.
+[PolyForm Noncommercial License 1.0.0](LICENSE) — free for personal and non-commercial use only.

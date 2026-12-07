@@ -14,6 +14,10 @@ export async function DELETE(
   }
 
   const { id } = await params;
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+    return Response.json({ error: "Invalid session id." }, { status: 400 });
+  }
+
   const { error, count } = await supabase
     .from("interview_sessions")
     .delete({ count: "exact" })
@@ -21,7 +25,8 @@ export async function DELETE(
     .eq("user_id", user.id);
 
   if (error) {
-    return Response.json({ error: error.message }, { status: 500 });
+    console.error("DELETE /api/sessions/[id] failed:", error);
+    return Response.json({ error: "Could not delete this session." }, { status: 500 });
   }
   if (!count) {
     return Response.json({ error: "Session not found." }, { status: 404 });

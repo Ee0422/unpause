@@ -4,60 +4,60 @@ import { CtaBand, FaqItem, SectionHead } from "@/components/ui";
 const points = [
   {
     num: "01",
-    title: "Detection is local",
+    title: "No recordings saved",
     children:
-      "Every signal — pauses, volume, pace, fillers, optionally facial expression — is measured on your device. Raw audio never leaves it, and no raw recording is ever stored.",
+      "Your microphone audio and camera video are processed live for real-time feedback and never saved as audio or video files.",
   },
   {
     num: "02",
-    title: "The model sees a snippet and numbers",
+    title: "Your face stays on your device",
     children:
-      "When a signal matters, the model receives a short text snippet from around that moment and a few numbers, such as a pause of 1.8 seconds against your normal 0.5. It never receives your audio or your face.",
+      "Live expression and eye-contact checks run right inside your browser. If you click Check framing before starting, a single snapshot is checked in memory and discarded right away.",
   },
   {
     num: "03",
-    title: "The camera is a mirror",
+    title: "Only text and summary stats reach the AI coach",
     children:
-      "The video module shows your face back to you and nothing else. Expression signals are computed on-device and shown only to you. No frame is stored, sent or scored.",
+      "When generating tailored questions, feedback, or your debrief, the AI only receives your text transcript and simple delivery numbers (like speaking pace or pause length) — never your raw voice or video.",
   },
   {
     num: "04",
-    title: "Your account stores three things",
+    title: "Your account stays minimal",
     children:
-      "Your name, your email, and a salted hash of your password. Nothing else. No payment details, because there is nothing to pay for.",
+      "Whether you sign in with Google or email, we only keep your basic account details (name, email, and optional profile photo) to keep your practice room private.",
   },
   {
     num: "05",
-    title: "One cookie, HttpOnly",
+    title: "Secure sign-in sessions",
     children:
-      "Your session is one HttpOnly cookie. It cannot be read by scripts, and it is the only cookie Unpause sets.",
+      "Your login is kept active using standard secure session cookies — no ad trackers, analytics pixels, or third-party marketing cookies.",
   },
   {
     num: "06",
-    title: "Your sessions stay yours",
+    title: "Your debriefs stay private",
     children:
-      "Session records — your answers, their timing and their diagnoses — are saved so you can review them. They are visible only to you and never shared or exported to anyone else.",
+      "Saved transcripts and debriefs are locked to your account so only you can open or view them.",
   },
   {
     num: "07",
-    title: "Only you can see your answers",
+    title: "Delete anytime",
     children:
-      "Answers, transcripts and diagnoses are visible only to you. There is no sharing feature, no coach view, no report anyone else can pull.",
+      "You can delete individual sessions or clear all your saved debriefs from Past debriefs whenever you choose.",
   },
 ];
 
 const privacyFaqs = [
   {
     q: "Do you train a model on my answers?",
-    a: "No. Nothing you say or type is used to train anything. The model receives a short snippet and a few numbers to produce one diagnosis, and that is the end of its use.",
+    a: "No. Your practice answers are never used to train Unpause models. Only your text transcript and brief delivery stats are sent to generate your personal feedback and debrief.",
   },
   {
-    q: "What exactly is 'a short snippet'?",
-    a: "Roughly the words around the flagged moment — a sentence or two — plus numbers like pause length and relative volume. Not your whole answer, not your audio.",
+    q: "Is my voice or video ever stored?",
+    a: "No. Live speech is transcribed in memory and discarded, and live face tracking runs in your browser. Only the text transcript and debrief summary you choose to keep are saved to your account.",
   },
   {
     q: "How long are my session records kept?",
-    a: "For as long as your account exists. Your answers, their timing and their diagnoses are saved so you can review your progress, and they are visible only to you.",
+    a: "Only until you delete them. You can remove any session or clear all of your saved debriefs from Past debriefs at any time.",
   },
 ];
 
@@ -67,11 +67,11 @@ export default function Privacy() {
       <section className="hero">
         <div className="container-narrow hero-inner">
           <h1 style={{ margin: "28px 0 26px" }}>
-            What we keep, and <em>what we never see.</em>
+            What we keep, and <em>what we never store.</em>
           </h1>
           <p className="lede" style={{ margin: "0 auto" }}>
-            Short version: your voice and your face stay on your device. The model reads a snippet
-            and some numbers. Your session records stay yours, and only yours.
+            Short version: your voice and video are never recorded or stored. Only your text
+            notes and debriefs are saved privately to your account.
           </p>
         </div>
       </section>
@@ -120,10 +120,10 @@ export default function Privacy() {
       <CtaBand
         headline={
           <>
-            Practise without <em>leaving anything behind.</em>
+            Practise without <em>leaving recordings behind.</em>
           </>
         }
-        sub="Detection on your device. Your session records stay yours."
+        sub="No audio or video stored. Your debriefs stay private to you."
       />
     </>
   );

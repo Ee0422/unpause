@@ -12,6 +12,7 @@ import {
   fmtDateLabel,
   isAuthConfigured,
   loadHistory,
+  persistHistory,
   saveSessionToCloud,
   type AudioDeliveryDetails,
   type FeedbackIssue,
@@ -305,6 +306,8 @@ export default function PracticeRoom() {
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const mountedRef = useRef(true);
   const liveNotesBodyRef = useRef<HTMLDivElement | null>(null);
+  const liveNotesPinnedRef = useRef(true);
+  const [liveNotesPinned, setLiveNotesPinned] = useState(true);
   const phaseRef = useRef<PracticePhase>("setup");
   const sessionIdRef = useRef(sessionId);
   const voiceIdRef = useRef(voiceId);
@@ -889,7 +892,7 @@ export default function PracticeRoom() {
             // The bridge's turn-finish response carries the final, cleaned
             // transcript for this exact turn — use it over the polled state.
             answer_text: (data.answer_text || "").trim(),
-            followup_question: data.followup_question || null,
+            followup_question: data.feedback.followup_question || null,
             delivery: turnDeliveryRef.current ?? null,
             feedback: {
               headline: data.feedback.headline,
@@ -957,29 +960,69 @@ export default function PracticeRoom() {
 
           if (isAuthConfigured()) {
             // Signed in (or config present): persist to the database.
-            const saveRes = await saveSessionToCloud(
-              role.trim() || (mode === "free" ? "Free practice" : "Practice interview"),
-              mode,
-              voiceIdRef.current,
-              Date.now() - sessionStartRef.current,
-              completedTurnsRef.current,
-              nextSummary
-            );
-            if (saveRes.ok && saveRes.id) {
-              const entry: SavedDebrief = {
-                id: saveRes.id,
-                createdAt: new Date().toISOString(),
-                role: role.trim() || (mode === "free" ? "Free practice" : "Practice interview"),
-                summary: nextSummary,
-              };
-              setSavedDebriefs((prev) => [entry, ...prev]);
-              setActiveSavedId(entry.id);
-            } else if (mountedRef.current) {
-              setSaveNotice(saveRes.error ?? "Could not save this session.");
+            // Prefer the backend debrief's per_question list so mid-answer End & debrief
+            // turns, follow-ups, tags, and stronger rewrites are all preserved.
+            const perQ = nextSummary.debrief?.per_question ?? [];
+            const turnsToSave: Array<Record<string, unknown>> =
+              perQ.length > 0
+                ? perQ.map((qItem, idx) => {
+                    const captured =
+                      completedTurnsRef.current.find((c) => c.question === qItem.question) ??
+                      completedTurnsRef.current[idx];
+                    return {
+                      question: qItem.question,
+                      answer_text: qItem.answer_text ?? "",
+                      followup_question: qItem.followup_question ?? null,
+                      followup_answer: qItem.followup_answer ?? null,
+                      followups: qItem.followups ?? [],
+                      tags: qItem.tags ?? [],
+                      delivery: (captured?.delivery as Record<string, unknown> | null) ?? null,
+                      feedback: {
+                        what_worked: qItem.what_worked ?? "",
+                        what_was_missing: qItem.what_was_missing ?? "",
+                        stronger_rewrite: qItem.stronger_rewrite ?? "",
+                        issues: qItem.issues ?? [],
+                      },
+                    };
+                  })
+                : completedTurnsRef.current;
+
+            if (turnsToSave.length > 0) {
+              const saveRes = await saveSessionToCloud(
+                role.trim() || (mode === "free" ? "Free practice" : "Practice interview"),
+                mode,
+                voiceIdRef.current,
+                Date.now() - sessionStartRef.current,
+                turnsToSave,
+                nextSummary
+              );
+              if (saveRes.ok && saveRes.id) {
+                const entry: SavedDebrief = {
+                  id: saveRes.id,
+                  createdAt: new Date().toISOString(),
+                  role: role.trim() || (mode === "free" ? "Free practice" : "Practice interview"),
+                  summary: nextSummary,
+                };
+                setSavedDebriefs((prev) => [entry, ...prev]);
+                setActiveSavedId(entry.id);
+              } else if (mountedRef.current) {
+                setSaveNotice(saveRes.error ?? "Could not save this session.");
+              }
             }
           } else {
-            // Signed out: nothing is saved. Show a one-time notice.
-            setSaveNotice("Signed out — this session wasn't saved. Sign in to keep your debriefs.");
+            // Local mode without Supabase: preserve localStorage debrief history.
+            const entry: SavedDebrief = {
+              id: `${Date.now()}`,
+              createdAt: new Date().toISOString(),
+              role: role.trim() || (mode === "free" ? "Free practice" : "Practice interview"),
+              summary: nextSummary,
+            };
+            setSavedDebriefs((prev) => {
+              const updated = [entry, ...prev].slice(0, MAX_SAVED_DEBRIEFS);
+              persistHistory(updated);
+              return updated;
+            });
+            setActiveSavedId(entry.id);
           }
         }
         if (stayOnReview && mountedRef.current) {
@@ -1092,6 +1135,8 @@ export default function PracticeRoom() {
     phase === "live"
       ? (audioState?.transcript?.turn_words ?? audioState?.transcript?.recent_words ?? [])
       : [];
+  const lastLiveWord = words.length > 0 ? words[words.length - 1] : null;
+  const liveNotesSig = `${words.length}:${lastLiveWord?.start_ms ?? 0}:${lastLiveWord?.word ?? ""}`;
   const mic = audioState?.mic;
   const metrics = audioState?.metrics;
   const liveWpm =
@@ -1158,14 +1203,33 @@ export default function PracticeRoom() {
           ? "closing"
           : "middle";
 
-  useEffect(() => {
+  const handleLiveNotesScroll = useCallback(() => {
     const el = liveNotesBodyRef.current;
     if (!el) return;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (distanceFromBottom < 64) {
+    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 36;
+    liveNotesPinnedRef.current = atBottom;
+    setLiveNotesPinned(atBottom);
+  }, []);
+
+  const jumpToLatestNotes = useCallback(() => {
+    liveNotesPinnedRef.current = true;
+    setLiveNotesPinned(true);
+    const el = liveNotesBodyRef.current;
+    if (el) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [words.length, activeQuestion, phase]);
+  }, []);
+
+  useEffect(() => {
+    liveNotesPinnedRef.current = true;
+    setLiveNotesPinned(true);
+  }, [activeQuestion, phase]);
+
+  useEffect(() => {
+    const el = liveNotesBodyRef.current;
+    if (!el || !liveNotesPinnedRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  }, [liveNotesSig, activeQuestion, phase]);
 
   return (
     <div className="room room-v2">
@@ -1191,9 +1255,18 @@ export default function PracticeRoom() {
             <span className="room-script-dot" />
             <span className="room-script-dot" />
             <span className="room-script-title">Live notes</span>
+            {phase === "live" && words.length > 0 && !liveNotesPinned && (
+              <button type="button" className="room-script-jump" onClick={jumpToLatestNotes}>
+                ↓ Latest
+              </button>
+            )}
             {phase === "live" && <span className="room-script-meta">{segmentLabel}</span>}
           </div>
-          <div className="room-script-body" ref={liveNotesBodyRef}>
+          <div
+            className="room-script-body"
+            ref={liveNotesBodyRef}
+            onScroll={handleLiveNotesScroll}
+          >
             {words.length === 0 ? (
               <p className="rs-line">
                 {phase === "live"

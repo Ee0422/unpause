@@ -137,12 +137,13 @@ export function SiteFooter() {
             <Link href="/how-it-works">How it works</Link>
             <Link href="/pricing">Pricing</Link>
             <Link href="/about">About</Link>
+            <Link href="/about#credits">Credits</Link>
             <Link href="/privacy">Privacy</Link>
           </nav>
         </div>
         <p className="footer-note">
-          Built for the YTL AI Lab Hackathon. Unpause is a self-practice tool for candidates — not
-          for screening or evaluating other people.
+          Built for the YTL AI Lab Hackathon. Released under PolyForm Noncommercial 1.0.0 — a
+          self-practice tool for candidates, not for screening or evaluating other people.
         </p>
       </div>
     </footer>

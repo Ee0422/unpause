@@ -195,6 +195,63 @@ export async function saveSessionToCloud(
   }
 }
 
+/** Normalize raw Supabase `/api/sessions` rows into sorted `SavedDebrief` entries. */
+export function mapCloudSessionsToDebriefs(sessions: unknown[]): SavedDebrief[] {
+  if (!Array.isArray(sessions)) return [];
+  return sessions
+    .filter((s): s is Record<string, any> => Boolean(s && typeof s === "object"))
+    .map((s) => {
+      const deb = Array.isArray(s.debriefs) ? s.debriefs[0] : s.debriefs;
+      const rawTurns = Array.isArray(s.interview_turns) ? [...s.interview_turns] : [];
+      rawTurns.sort((a: any, b: any) => Number(a?.turn_index ?? 0) - Number(b?.turn_index ?? 0));
+
+      return {
+        id: String(s.id),
+        createdAt: String(s.created_at),
+        role: String(s.role ?? "Practice interview"),
+        summary: {
+          debrief: deb
+            ? {
+                session_mode: s.mode === "free" ? "free" : "adaptive",
+                overall_impression: typeof deb.overall_impression === "string" ? deb.overall_impression : "",
+                strengths: Array.isArray(deb.strengths) ? deb.strengths : [],
+                priorities: Array.isArray(deb.priorities) ? deb.priorities : [],
+                per_question: rawTurns.map((t: any): DebriefQuestionItem => {
+                  const fb = t?.feedback && typeof t.feedback === "object" ? t.feedback : null;
+                  return {
+                    question: String(t?.question ?? ""),
+                    answer_text: typeof t?.answer_text === "string" ? t.answer_text : "",
+                    followup_question:
+                      typeof t?.followup_question === "string" ? t.followup_question : undefined,
+                    followup_answer:
+                      typeof t?.followup_answer === "string" ? t.followup_answer : undefined,
+                    followups: Array.isArray(t?.followups) ? t.followups : [],
+                    tags: Array.isArray(t?.tags) ? t.tags : [],
+                    issues: Array.isArray(fb?.issues) ? fb.issues : [],
+                    what_worked: typeof fb?.what_worked === "string" ? fb.what_worked : "",
+                    what_was_missing:
+                      typeof fb?.what_was_missing === "string"
+                        ? fb.what_was_missing
+                        : typeof fb?.to_sharpen === "string"
+                          ? fb.to_sharpen
+                          : "",
+                    stronger_rewrite:
+                      typeof fb?.stronger_rewrite === "string" ? fb.stronger_rewrite : "",
+                  };
+                }),
+              }
+            : null,
+          audio: {
+            session_score: deb?.scores ?? null,
+            latest_metrics: deb?.metrics ?? null,
+            transcript_text: typeof deb?.transcript_text === "string" ? deb.transcript_text : undefined,
+          },
+          review: deb?.video_review ?? null,
+        },
+      };
+    });
+}
+
 /** GET the signed-in user's session history from the database. */
 export async function loadHistoryFromCloud(): Promise<SavedDebrief[]> {
   try {
@@ -202,36 +259,7 @@ export async function loadHistoryFromCloud(): Promise<SavedDebrief[]> {
     if (!res.ok) return [];
     const data = await res.json();
     const sessions = Array.isArray(data?.sessions) ? data.sessions : [];
-    return sessions.map((s: any) => ({
-      id: String(s.id),
-      createdAt: String(s.created_at),
-      role: String(s.role ?? "Practice interview"),
-      summary: {
-        debrief: s.debriefs
-          ? {
-              overall_impression: s.debriefs.overall_impression ?? "",
-              strengths: s.debriefs.strengths ?? [],
-              priorities: s.debriefs.priorities ?? [],
-              per_question: (s.interview_turns ?? []).map((t: any) => ({
-                question: t.question,
-                answer_text: t.answer_text ?? "",
-                followup_question: t.followup_question ?? undefined,
-                followup_answer: t.followup_answer ?? undefined,
-                followups: t.followups ?? [],
-                tags: t.tags ?? [],
-                delivery: t.delivery ?? undefined,
-                feedback: t.feedback ?? undefined,
-              })),
-            }
-          : null,
-        audio: {
-          session_score: s.debriefs?.scores ?? null,
-          latest_metrics: s.debriefs?.metrics ?? null,
-          transcript_text: s.debriefs?.transcript_text ?? null,
-        },
-        review: s.debriefs?.video_review ?? null,
-      },
-    }));
+    return mapCloudSessionsToDebriefs(sessions);
   } catch {
     return [];
   }

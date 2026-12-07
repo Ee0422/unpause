@@ -14,6 +14,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 import hmac
 import json
+import logging
 import os
 import re
 import shutil
@@ -27,6 +28,8 @@ from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 BRIDGE_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(BRIDGE_DIR)
@@ -1095,10 +1098,14 @@ class CoachSession:
                 audio_end = self.audio.drain_browser_audio(0.4)
                 clean_words, _, clean_end = self.audio.transcribe_turn_buffer()
                 if clean_words is not None:
-                    audio_end = max(audio_end, clean_end)
                     pipeline = self.audio._pipeline
                     if pipeline is not None and hasattr(pipeline.stt, "replace_turn_words"):
-                        pipeline.stt.replace_turn_words(audio_start, audio_end, clean_words)
+                        pipeline.stt.replace_turn_words(audio_start, clean_end, clean_words)
+                    if audio_end > clean_end + 1000:
+                        # Turn exceeded buffered PCM cap: keep streaming words past clean_end too.
+                        clean_words = None
+                    else:
+                        audio_end = max(audio_end, clean_end)
                 else:
                     audio_end = self.audio.wait_for_stt_flush(4.5)
             else:
@@ -1532,9 +1539,19 @@ def create_app(
 
         path = request.url.path
         if path in ("/frame", "/audio/chunk"):
-            # Highest-frequency endpoints: default 600/min per client (~10/s).
-            limit = _env_int("UNPAUSE_MAX_STREAM_REQ_PER_MIN", 600)
-            if not rate_limiter.allow(f"stream:{client_ip}", limit, 60.0):
+            # Separate per-session buckets so live camera (~240/min) and 192ms mic PCM
+            # (~313/min) never starve each other or trip 429 during normal sessions.
+            sess_key = _sanitize_session_id(request.headers.get("x-session-id") or "anon")
+            stream_override = (os.getenv("UNPAUSE_MAX_STREAM_REQ_PER_MIN") or "").strip()
+            if path == "/frame":
+                default_limit = int(stream_override) if stream_override.isdigit() else 600
+                limit = _env_int("UNPAUSE_MAX_FRAME_REQ_PER_MIN", default_limit)
+                bucket_key = f"frame:{client_ip}:{sess_key}"
+            else:
+                default_limit = max(900, int(stream_override)) if stream_override.isdigit() else 900
+                limit = _env_int("UNPAUSE_MAX_AUDIO_REQ_PER_MIN", default_limit)
+                bucket_key = f"audio:{client_ip}:{sess_key}"
+            if not rate_limiter.allow(bucket_key, limit, 60.0):
                 return Response(
                     content=json.dumps(
                         {"ok": False, "error": "Rate limit exceeded. Please wait a moment and try again."}
@@ -1649,7 +1666,7 @@ def create_app(
         body = await _read_json_body(request)
         user_id = (request.headers.get("x-user-id") or "").strip()
         if user_id:
-            logging.info("session started for user %s", user_id)
+            logger.info("session started for user %s", user_id)
         res = _session_for(request).start_session(
             voice_enabled=body.get("voice", False),
             segment=body.get("segment", "Free practice"),

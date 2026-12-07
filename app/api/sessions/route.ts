@@ -57,7 +57,8 @@ export async function GET() {
     .order("created_at", { ascending: false });
 
   if (error) {
-    return Response.json({ error: error.message }, { status: 500 });
+    console.error("GET /api/sessions failed:", error);
+    return Response.json({ error: "Could not load your sessions." }, { status: 500 });
   }
   return Response.json({ ok: true, sessions });
 }
@@ -72,24 +73,36 @@ export async function POST(request: Request) {
     );
   }
 
-  // Cap the body: a full session with transcript is well under 1 MB.
+  // Cap the actual body size: a full session with transcript is well under 1 MB.
   const contentLength = Number(request.headers.get("content-length") ?? 0);
   if (contentLength > 1_000_000) {
     return Response.json({ error: "Session payload too large." }, { status: 413 });
   }
 
+  let rawText: string;
+  try {
+    rawText = await request.text();
+  } catch {
+    return Response.json({ error: "Invalid request body." }, { status: 400 });
+  }
+  if (rawText.length > 1_000_000) {
+    return Response.json({ error: "Session payload too large." }, { status: 413 });
+  }
+
   let payload: SessionPayload;
   try {
-    payload = (await request.json()) as SessionPayload;
+    payload = JSON.parse(rawText) as SessionPayload;
   } catch {
     return Response.json({ error: "Invalid request body." }, { status: 400 });
   }
 
   const turns = Array.isArray(payload.turns)
-    ? payload.turns.filter(
-        (t): t is TurnPayload =>
-          Boolean(t) && typeof t === "object" && typeof (t as TurnPayload).question === "string"
-      )
+    ? payload.turns
+        .filter(
+          (t): t is TurnPayload =>
+            Boolean(t) && typeof t === "object" && typeof (t as TurnPayload).question === "string"
+        )
+        .slice(0, 50)
     : [];
   if (turns.length === 0) {
     return Response.json(
@@ -111,10 +124,8 @@ export async function POST(request: Request) {
     .single();
 
   if (sessionError || !sessionRow) {
-    return Response.json(
-      { error: sessionError?.message ?? "Could not create the session." },
-      { status: 500 }
-    );
+    console.error("POST /api/sessions session insert failed:", sessionError);
+    return Response.json({ error: "Could not save this session." }, { status: 500 });
   }
   const sessionId = sessionRow.id as string;
 
@@ -122,18 +133,21 @@ export async function POST(request: Request) {
     session_id: sessionId,
     turn_index: i,
     question: String(t.question ?? "").slice(0, 4000),
-    answer_text: t.answer_text ?? null,
-    followup_question: t.followup_question ?? null,
-    followup_answer: t.followup_answer ?? null,
-    followups: t.followups ?? [],
+    answer_text: typeof t.answer_text === "string" ? t.answer_text.slice(0, 20000) : null,
+    followup_question:
+      typeof t.followup_question === "string" ? t.followup_question.slice(0, 4000) : null,
+    followup_answer:
+      typeof t.followup_answer === "string" ? t.followup_answer.slice(0, 20000) : null,
+    followups: Array.isArray(t.followups) ? t.followups.slice(0, 20) : [],
     tags: Array.isArray(t.tags) ? t.tags.slice(0, 40) : [],
     delivery: t.delivery ?? null,
     feedback: t.feedback ?? null,
   }));
   const { error: turnsError } = await supabase.from("interview_turns").insert(turnRows);
   if (turnsError) {
+    console.error("POST /api/sessions turns insert failed:", turnsError);
     await supabase.from("interview_sessions").delete().eq("id", sessionId);
-    return Response.json({ error: turnsError.message }, { status: 500 });
+    return Response.json({ error: "Could not save this session." }, { status: 500 });
   }
 
   const summary = payload.summary;
@@ -149,11 +163,15 @@ export async function POST(request: Request) {
     scores: summary?.audio?.session_score ?? null,
     metrics: summary?.audio?.latest_metrics ?? null,
     video_review: summary?.review ?? null,
-    transcript_text: summary?.audio?.transcript_text ?? null,
+    transcript_text:
+      typeof summary?.audio?.transcript_text === "string"
+        ? summary.audio.transcript_text.slice(0, 120000)
+        : null,
   });
   if (debriefError) {
+    console.error("POST /api/sessions debrief insert failed:", debriefError);
     await supabase.from("interview_sessions").delete().eq("id", sessionId);
-    return Response.json({ error: debriefError.message }, { status: 500 });
+    return Response.json({ error: "Could not save this session." }, { status: 500 });
   }
 
   return Response.json({ ok: true, id: sessionId });
@@ -167,7 +185,8 @@ export async function DELETE() {
   }
   const { error } = await supabase.from("interview_sessions").delete().eq("user_id", user.id);
   if (error) {
-    return Response.json({ error: error.message }, { status: 500 });
+    console.error("DELETE /api/sessions failed:", error);
+    return Response.json({ error: "Could not delete your sessions." }, { status: 500 });
   }
   return Response.json({ ok: true });
 }

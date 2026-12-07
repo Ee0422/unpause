@@ -20,14 +20,14 @@
 
 | Area | Current State | Launch Gap |
 |---|---|---|
-| Practice Room (`/practice`) | Working end-to-end (browser mic + cam + Kokoro TTS + Gemini Q&A) | History lives only in browser `localStorage` |
-| Auth (`/login`, `/signup`) | UI-only forms (redirect without verification) | No real auth, password hashing, cookies, or Google OAuth |
-| Dashboard & History (`/dashboard`, `/history`) | Initial UI shells built (backed by browser `localStorage`) | Needs real DB persistence, auth gating, progress charts & saved resumes |
-| Database | None (`localStorage` + per-tab memory in `video_bridge`) | Needs managed PostgreSQL + persistent storage |
-| Python Backend (`video_bridge/`) | FastAPI + Uvicorn + per-tab `X-Session-Id` + `Dockerfile` | Needs auth guard, rate limits, cloud deployment |
-| Audio / STT | Browser 192 ms PCM + `base.en` + domain prompt | Jargon glossary, `small.en`/cloud STT option, speaker echo tuning |
-| Video Feedback | End-session review + per-turn eye contact % | Gaze direction & facial tension missing per-turn / mid-answer |
-| Website Pages & `README.md` | Draft hackathon marketing copy + outdated root `README.md` | Must update claims, fix dead links, clean template leftovers |
+| Practice Room (`/practice`) | Working end-to-end (browser mic + cam + Kokoro TTS + Gemini Q&A) | History persists to Supabase when signed in (`localStorage` fallback locally) |
+| Auth (`/login`, `/signup`) | Supabase Google OAuth + Email/Password auth + `proxy.ts` route protection | Password reset UI / email verification polish & 1-click full account deletion |
+| Dashboard & History (`/dashboard`, `/history`) | DB-backed history when signed in (`localStorage` fallback locally) | Dedicated `/dashboard/[id]` deep-dive, progress charts, saved resumes UI |
+| Database | Supabase PostgreSQL (`0001_init.sql`) with RLS on all 6 tables | Wire `resumes` manager UI |
+| Python Backend (`video_bridge/`) | FastAPI + Uvicorn + `X-Session-Id` + `X-Internal-Token` + rate limits + `Dockerfile` | Cloud hosting & monitoring |
+| Audio / STT | Browser 192 ms PCM + `base.en` + domain prompt + key terms | Jargon post-STT normalization, `small.en`/cloud STT option, speaker echo tuning |
+| Video Feedback | Browser MediaPipe + end-session review + per-turn eye contact % + `D` signal panel | Gaze direction & facial tension passed into per-turn LLM feedback |
+| Website Pages & `README.md` | Accurate plain-English copy, third-party credits (`THIRD_PARTY_NOTICES.md`), updated `README.md` | Clean unused nested `app/package.json` / `app/src/app` leftovers if safe |
 
 ---
 
@@ -38,25 +38,25 @@
   - *Why PostgreSQL:* Relational data (users → sessions → turns → debriefs + JSONB metrics/timelines), easy migration, zero vendor lock-in, works seamlessly with Auth.js / Supabase Auth.
   - *Avoid for production:* SQLite on serverless/ephemeral containers (loses data on redeploy).
 - [ ] **Provision managed PostgreSQL database** (Supabase or Neon) and configure `DATABASE_URL` in `.env.example` & deployment settings.
-- [ ] **Design & run core schema migrations:**
-  - `users` (`id`, `name`, `email`, `password_hash`, `image`, `created_at`)
+- [x] **Design & run core schema migrations (`supabase/migrations/0001_init.sql`):**
+  - `profiles` (`id`, `display_name`, `avatar_url`, `created_at`)
   - `oauth_accounts` (`provider`, `provider_account_id`, `user_id`)
   - `resumes` (`id`, `user_id`, `filename`, `extracted_text`, `target_role`, `updated_at`)
   - `interview_sessions` (`id`, `user_id`, `role`, `mode`, `voice_id`, `duration_ms`, `created_at`)
-  - `interview_turns` (`id`, `session_id`, `turn_index`, `question`, `answer_text`, `followup_question`, `followup_answer`, `delivery_json`, `feedback_json`)
-  - `debriefs` (`id`, `session_id`, `overall_impression`, `strengths_json`, `priorities_json`, `per_question_json`, `scores_json`, `video_review_json`, `diagnosis_json`, `transcript_text`)
-- [ ] **Migrate Practice Room persistence off `localStorage`:** save finished sessions via Next.js API routes (`POST /api/sessions`, `GET /api/sessions`, `GET /api/sessions/[id]`, `DELETE /api/sessions/[id]`) while optionally keeping guest preview in `localStorage`.
+  - `interview_turns` (`id`, `session_id`, `turn_index`, `question`, `answer_text`, `followup_question`, `followup_answer`, `followups`, `tags`, `delivery`, `feedback`)
+  - `debriefs` (`id`, `session_id`, `overall_impression`, `strengths`, `priorities`, `scores`, `metrics`, `video_review`, `transcript_text`)
+- [x] **Migrate Practice Room persistence off `localStorage`:** save finished sessions via Next.js API routes (`GET/POST/DELETE /api/sessions`, `DELETE /api/sessions/[id]`) when Supabase is configured, keeping `localStorage` fallback when running locally without Supabase.
 - [ ] **Object storage (optional if keeping recordings/resumes):** decide whether uploaded resume PDFs stay text-only in Postgres or store files in Cloudflare R2 / S3 / Supabase Storage.
 
 ### 2. Real Authentication (Email/Password + Google OAuth)
-Currently [app/login/page.tsx](app/login/page.tsx) and [app/signup/page.tsx](app/signup/page.tsx) are UI placeholders that redirect directly to `/dashboard` or `/thanks` without authentication (and `login/page.tsx` explicitly promises HttpOnly cookies & real privacy).
-- [ ] **Install & configure Auth provider:** **Auth.js v5 (NextAuth)** with Prisma/Drizzle adapter (or **Supabase Auth** if choosing Supabase).
-- [ ] **Implement real Email + Password auth:** `bcrypt` / `argon2` password hashing, validation, real login error messages, and signed `HttpOnly` session cookies.
-- [ ] **Implement Google OAuth:** add `"Continue with Google"` button on `/login` and `/signup`, configure Google Cloud OAuth credentials (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`), and link accounts safely by verified email.
-- [ ] **Add Email Verification & Password Reset flow:** update helper copy (`"No password reset email yet"` in `login/page.tsx` / `signup/page.tsx`) and send transactional reset/verification emails (Resend / Postmark).
-- [ ] **Add Auth Middleware & User Isolation:** protect `/dashboard` (and gate or scope `/practice` history + `/api/sessions/*` + `X-User-Id` checks to the authenticated user).
-- [ ] **Implement Account Settings & 1-Click Delete All Data:** honor the promise on `/login` and `/privacy` (*"one click deletes all of it"*) with real cascade deletion of user sessions, debriefs, resumes, and account.
-- [ ] **Update navbar ([components/chrome.tsx](components/chrome.tsx)):** show user avatar/account menu + Log out when signed in instead of static Login / Sign up links.
+Supabase Auth (`@supabase/ssr`, `proxy.ts`, `app/login/page.tsx`, `app/signup/page.tsx`, `app/auth/callback/route.ts`, `app/auth/signout/route.ts`) is now wired with RLS on every table.
+- [x] **Install & configure Auth provider:** **Supabase Auth** (`@supabase/ssr`) with RLS policies in `supabase/migrations/0001_init.sql`.
+- [x] **Implement real Email + Password auth:** `EmailPasswordForm` (`components/email-auth.tsx`) backed by Supabase `signUp` / `signInWithPassword`.
+- [x] **Implement Google OAuth:** `GoogleButton` (`components/google-auth.tsx`) + `/auth/callback` code exchange.
+- [ ] **Add Password Reset flow:** add a `"Forgot password?"` reset email flow alongside Google sign-in.
+- [x] **Add Auth Middleware & User Isolation:** `proxy.ts` + `lib/supabase/proxy.ts` gate `/dashboard`, `/practice`, `/history`, `/api/video-coach/*`, and `/api/sessions/*` when Supabase env vars are set.
+- [/] **Implement Account Settings & 1-Click Delete All Data:** `/api/sessions` `DELETE` clears all saved sessions; still need full auth-account deletion endpoint if deleting the user profile itself.
+- [x] **Update navbar ([components/chrome.tsx](components/chrome.tsx)):** show user avatar/name + Log out (`POST /auth/signout`) when signed in.
 
 ### 3. Dashboard & Detailed Analytics (`/dashboard`)
 Initial `/dashboard` ([app/(studio)/dashboard/page.tsx](app/(studio)/dashboard/page.tsx)) and `/history` ([app/(studio)/history/page.tsx](app/(studio)/history/page.tsx)) UI shells are now implemented on top of browser `localStorage`, but still need database persistence, auth protection, and deeper analytics.
@@ -76,11 +76,11 @@ Initial `/dashboard` ([app/(studio)/dashboard/page.tsx](app/(studio)/dashboard/p
 `video_bridge/` now runs FastAPI + Uvicorn with per-tab `X-Session-Id` isolation and a root `Dockerfile`, but needs hardening for real public traffic.
 - [ ] **Host Next.js frontend (Vercel)** with `VIDEO_BRIDGE_URL`, `AUTH_SECRET`, `DATABASE_URL`, and OAuth env vars configured.
 - [ ] **Host Python backend (`Dockerfile`) on a 2 GB+ RAM persistent container host** (Railway, Fly.io, Render, or VPS) with `GEMINI_API_KEY` and strict `UNPAUSE_CORS_ORIGINS`.
-- [ ] **Authenticate Next.js → Python Backend requests:** require a shared secret header (`X-Internal-Token` checked by `video_bridge/server.py`) so random users on the internet cannot hit the Python container directly to burn Gemini/CPU quota.
-- [ ] **Add Rate Limiting & Payload Caps:** per-IP / per-user limits on `/tts`, `/interview/plan`, `/interview/turn-finish`, `/frame`, `/audio/chunk`, plus max request body sizes and max concurrent Whisper/MediaPipe jobs.
-- [ ] **Pre-warm models inside Docker image:** ensure both Kokoro (`kokoro-v1.0.fp16.onnx` + `voices-v1.0.bin`), all 4 voice presets' premade cues, and Whisper `base.en` are baked in during image build so container cold starts take seconds instead of downloading at runtime.
-- [ ] **Fix stale session file cleanup:** delete per-session temp directories in `outputs/sessions/<id>/` automatically after `end_session()` returns JSON or on TTL eviction so container disk does not fill up.
-- [ ] **Add `/health` readiness check & monitoring:** expose model readiness (`tts_ready`, `whisper_ready`, `mediapipe_ready`, memory/session count) for container health probes.
+- [x] **Authenticate Next.js → Python Backend requests:** `X-Internal-Token` (`UNPAUSE_INTERNAL_TOKEN` / `VIDEO_BRIDGE_TOKEN`) checked in `video_bridge/server.py`.
+- [x] **Add Rate Limiting & Payload Caps:** per-IP/session limits on `/frame`, `/audio/chunk`, `/tts`, `/interview/*`, and `UNPAUSE_MAX_BODY_BYTES`.
+- [x] **Pre-warm models inside Docker image:** `Dockerfile` fetches Git LFS weights and pre-warms Kokoro (`kokoro-v1.0.fp16.onnx` + `voices-v1.0.bin`) and Whisper `base.en` during build.
+- [x] **Fix stale session file cleanup:** `CoachSession._cleanup_session_out_dir()` cleans per-session dirs in `outputs/sessions/<id>/` on `end_session()`, `discard_session()`, and `shutdown()`.
+- [x] **Add `/health` readiness check & monitoring:** exposes `tts_ready`, `whisper`/audio availability, `ai_ready`, and `active_sessions`.
 
 ---
 
@@ -106,16 +106,10 @@ Initial `/dashboard` ([app/(studio)/dashboard/page.tsx](app/(studio)/dashboard/p
 - [ ] **Smart Follow-up Transition:** avoid speaking a canned transition when `turnFeedback.no_speech` is true; add keyboard shortcuts (e.g., Space/Enter to finish answering or advance).
 
 ### 8. Website Information, Copy & `README.md` Sync
-Several pages and docs still reflect early hackathon templates and contradict how the product now works:
-- [ ] **Rewrite Root [README.md](README.md):**
-  - Current README still says *"Setup instructions will be finalised during the hackathon"*, tells users `cd app` (Next.js now lives at repo root!), omits Git LFS (`git lfs pull`), `video_bridge/`, browser audio streaming, Kokoro TTS, and Docker deployment.
-  - Consolidate clear repo architecture (`audio/`, `video/`, `ai/`, `stt/`, `video_bridge/`, `app/`), local setup, and deployment docs.
-- [ ] **Audit Guest vs Signed-In Navigation Links Across Website:**
-  - Once real auth exists, route guest CTAs in [app/page.tsx](app/page.tsx), [app/login/page.tsx](app/login/page.tsx), and [app/pricing/page.tsx](app/pricing/page.tsx) cleanly between `/practice` and authenticated `/dashboard`.
-- [ ] **Update Pricing Page ([app/pricing/page.tsx](app/pricing/page.tsx)):** currently claims *"Free in full, forever during the hackathon"*. Decide final public tiers (e.g., Free local/limited tier vs Pro hosted tier or open-source framing) and update copy cleanly.
-- [ ] **Update Privacy Page ([app/privacy/page.tsx](app/privacy/page.tsx)):** accurately document what runs locally vs what leaves to cloud APIs (Gemini LLM, hosted backend if deployed, Google OAuth data, deletion policy, no raw video/audio stored permanently if ephemeral).
-- [ ] **Update How It Works ([app/how-it-works/page.tsx](app/how-it-works/page.tsx)) & About ([app/about/page.tsx](app/about/page.tsx)):** align copy with the 1-on-1 adaptive interviewer experience (tailored questions, real-time spoken feedback, follow-ups, hiring-manager debrief with rewrites).
-- [ ] **Audit & Clean Unused Nested Template Files:** verify whether leftover `app/src/app/` and `app/package.json` (Next.js route shows `○ /src/app` in `next build`!) should be removed to keep the codebase clean.
+- [x] **Rewrite Root [README.md](README.md):** updated with accurate setup (Git LFS, `.venv`, root `npm install`, `.env`, Supabase migration, Docker deploy, `D` shortcut, and credits).
+- [x] **Add Third-Party Credits & Notices (`THIRD_PARTY_NOTICES.md` & `/about#credits`):** documented DeepFashion2 citation, MediaPipe, Kokoro-82M, faster-whisper/Whisper, Silero VAD, Gemini, Next.js, FastAPI, Supabase, and fonts.
+- [x] **Update Pricing, Privacy, How It Works, About, Login & Thanks pages:** aligned copy in plain, non-technical English with the actual 1-on-1 adaptive/free-practice experience and Supabase privacy model.
+- [x] **Audit & Clean Unused Nested Template Files:** removed leftover `app/tsconfig.json`, `app/package.json`, `app/next.config.ts`, `app/README.md`, and `app/tsconfig.tsbuildinfo` so VS Code resolves the root TypeScript config cleanly.
 
 ---
 

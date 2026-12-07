@@ -593,7 +593,7 @@ class _ObservableAudioPipeline(AudioCoachPipeline):
         recent_words = self._serialize_words(recent, spans)
 
         if turn_start_ms is not None:
-            turn_slice = [w for w in words if int(w.end_ms) >= int(turn_start_ms)][-250:]
+            turn_slice = [w for w in words if int(w.end_ms) >= int(turn_start_ms)][-2000:]
             turn_dis = detect_disfluencies(
                 turn_slice,
                 utterance_start_ms=turn_slice[0].start_ms if turn_slice else int(turn_start_ms),
@@ -693,7 +693,7 @@ def export_transcript_json(
 class AudioSessionRunner:
     """Lifecycle manager running AudioCoachPipeline in a background thread."""
 
-    MAX_TURN_PCM_BYTES = 16000 * 2 * 180
+    MAX_TURN_PCM_BYTES = 16000 * 2 * 600
 
     def __init__(self) -> None:
         self._lock = threading.Lock()

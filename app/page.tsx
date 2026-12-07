@@ -67,9 +67,9 @@ const mockCards = [
   },
   {
     num: "03",
-    title: "Two speeds, no interruption",
+    title: "Gentle coaching, at your pace",
     children:
-      "Unpause never talks over your answer. Feedback waits for the moment it can help: during the retry, not mid-sentence.",
+      "Quick spoken nudges wait for natural pauses by default (and can be muted anytime), while detailed feedback arrives right after you finish answering.",
   },
 ];
 
@@ -77,52 +77,55 @@ const videoCards = [
   {
     num: "01",
     title: "The camera is optional",
-    children: "Audio-only practice is the default. The video module is there when you want it, never required.",
+    children:
+      "Turn the camera off anytime in Settings, or hide your own video while keeping eye-contact coaching on.",
   },
   {
     num: "02",
     title: "It notices your face, privately",
-    children: "Expressions are read on your device to catch the moment confidence drops. No frame is ever stored or sent.",
+    children:
+      "Your expressions and eye contact are read live in your browser without recording or saving any video.",
   },
   {
     num: "03",
     title: "It is a mirror",
-    children: "What the camera sees is shown back to you, and only to you. There is no score attached to a face.",
+    children:
+      "No employer rating — what the camera notices is shown only to you so you can catch habits like looking away or tensing up.",
   },
 ];
 
 const faqs = [
   {
     q: "Is this another mock-interview tool?",
-    a: "No. A mock exam tests you before it teaches you. Unpause listens while you answer, names one cause when you stumble, and hands the same question back. It trains the moment, not the score.",
+    a: "No. A mock exam grades you after it is too late. Unpause listens while you answer, explains what to sharpen right after each turn, and lets you retry or take a tailored follow-up.",
   },
   {
-    q: "Does my audio leave my device?",
-    a: "No. Detection runs entirely on your device. Raw audio never leaves it. The model only ever sees a short text snippet and a few numbers.",
+    q: "Are my voice or video recorded?",
+    a: "No. Your voice and camera feed are processed live only to generate your live notes and coaching feedback. Raw audio and video are never recorded, stored, or used to train AI.",
   },
   {
     q: "Will it judge my accent?",
-    a: "Never. Your accent, your pace, your pauses and your fillers are on the amnesty list. None of them are scored, flagged or counted against you.",
+    a: "Never. Your accent is never scored or judged. Unpause highlights pacing, pauses, and filler words privately for you — never as a pass-or-fail grade.",
   },
   {
-    q: "What is a diagnosis, exactly?",
-    a: "One plain-words claim, such as 'you described the work but never said what changed because of it'. Every diagnosis is a testable claim you can disagree with, and it says 'it doesn't know' when the evidence is thin.",
+    q: "What kind of feedback do I get?",
+    a: "Clear, everyday coaching: what landed well, one specific thing to sharpen (quoting your own words), a follow-up question, and a full summary at the end of your session.",
   },
   {
     q: "Why is the camera optional?",
-    a: "Because the camera is a mirror, not an examiner. It is there so you can see yourself as you actually looked. Nothing from it is scored, stored or sent.",
+    a: "Because the camera is there to help you, not test you. Use it to check your eye contact and framing, hide your self-view if it distracts you, or switch it off completely.",
   },
   {
     q: "How long do I get for an answer?",
-    a: "As long as you need. There is no fixed duration: Unpause records how long you actually speak on each answer and shows it back to you in the session summary.",
+    a: "As long as you need. There is no fixed countdown timer: take your time on each answer and press Done answering whenever you are ready.",
   },
   {
     q: "How much does it cost?",
-    a: "Nothing. Unpause is free in full for non-commercial use. It was built for the YTL AI Lab Hackathon and there is nothing to buy.",
+    a: "Nothing. Unpause is free for personal, non-commercial practice. It was built for the YTL AI Lab Hackathon and stays free to use.",
   },
   {
     q: "Can anyone else see my answers?",
-    a: "No. Your practice room is yours. Answers, transcripts and diagnoses are visible only to you.",
+    a: "No. Your practice history and debriefs belong to your account and are visible only to you. You can delete them anytime.",
   },
   {
     q: "Can it be used to screen candidates?",
@@ -256,7 +259,7 @@ export default function Home() {
             </Link>
           </div>
           <p className="small-print hero-fineprint">
-            No card. Detection runs on your device; raw audio never leaves it.
+            No card. Your voice and video are never recorded or stored.
           </p>
         </div>
       </section>
@@ -313,7 +316,7 @@ export default function Home() {
               <div className="proof-num">
                 <CountUp to={0} />
               </div>
-              <p className="proof-label">raw recordings sent to the model</p>
+              <p className="proof-label">raw audio or video recordings stored</p>
             </div>
           </div>
         </div>
@@ -371,8 +374,8 @@ export default function Home() {
             </span>
           </div>
           <p className="lede" style={{ marginTop: 24 }}>
-            None of these are scored. Unpause listens for the moment the answer lost its thread —
-            and says so in one plain sentence.
+            Your accent is never judged. Pace, pauses, and filler words are highlighted privately
+            so you can spot habits — never as a pass-or-fail grade.
           </p>
         </div>
       </section>
@@ -387,7 +390,7 @@ export default function Home() {
                 Audio only. <em>Or audio and face.</em>
               </>
             }
-            lede="The video module is a mirror. It shows you what your face did at the moment your answer broke. Nothing it sees is stored or sent."
+            lede="The camera is a mirror. It helps you keep steady eye contact and notice facial tension while you answer — with zero video recorded or saved."
           />
           <div className="card-grid">
             {videoCards.map((c) => (

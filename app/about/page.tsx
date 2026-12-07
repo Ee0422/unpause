@@ -78,28 +78,28 @@ export default function About() {
             eyebrow="Design decisions"
             title={
               <>
-                What we removed <em>on purpose.</em>
+                What we built <em>differently.</em>
               </>
             }
           />
-          <Prose num="01" title="No score, anywhere">
+          <Prose num="01" title="No pass-or-fail grade">
             <p>
-              There is no number attached to you in the product. Not a percentage, not a rating, not
-              a trend line. A score would make it a judge, and a judge gets argued with instead of
-              used.
+              Unpause never hands you an exam grade or an employer rating. Helpful delivery stats
+              (like speaking pace and eye contact) sit quietly inside your optional Details drawer
+              and debrief so you can track your own progress without feeling judged.
             </p>
           </Prose>
-          <Prose num="02" title="No accent, pace or filler policing">
+          <Prose num="02" title="No accent policing">
             <p>
-              Your accent, your pace, your pauses and your fillers are on the amnesty list. They are
-              how you speak. Flagging them trains people to sand themselves down, not to answer
-              better.
+              Your accent is never scored or penalised. Pacing, pauses, and filler highlights are
+              shown privately as gentle reminders for your own awareness — not defects to erase.
             </p>
           </Prose>
-          <Prose num="03" title="No dashboard">
+          <Prose num="03" title="Calm room first, details on demand">
             <p>
-              One cause, in one sentence, at the moment it helps. Not eight charts. If the evidence
-              is thin, the product says it doesn't know instead of inventing a number.
+              During a live answer, you see a quiet 1-on-1 room and plain-English coaching — not a
+              cluttered wall of gauges. Deeper delivery charts stay tucked away until you open
+              Details or review your debrief.
             </p>
           </Prose>
         </div>
@@ -144,9 +144,72 @@ export default function About() {
             </div>
           </div>
           <p className="lede" style={{ marginTop: 24 }}>
-            Questions or feedback? Write to us at hello@unpause.example — we read everything during
-            the hackathon.
+            Questions or feedback? Visit our{" "}
+            <a
+              href="https://github.com/Ee0422/unpause"
+              target="_blank"
+              rel="noreferrer"
+              style={{ textDecoration: "underline", textUnderlineOffset: 3 }}
+            >
+              GitHub repository
+            </a>{" "}
+            to open an issue or follow our progress.
           </p>
+        </div>
+      </section>
+
+      <section id="credits" className="band band-alt">
+        <div className="container">
+          <SectionHead
+            eyebrow="Credits"
+            title={
+              <>
+                Open-source models &amp; <em>acknowledgements.</em>
+              </>
+            }
+            lede="Unpause stands on the shoulders of open research, open-weight models, and developer tools. Full license details live in THIRD_PARTY_NOTICES.md in our repository."
+          />
+          <div className="card-grid grid-two">
+            <div className="card" data-reveal>
+              <h3>Speech &amp; Voice</h3>
+              <p>
+                <strong>faster-whisper</strong> (SYSTRAN, MIT) &amp; <strong>OpenAI Whisper</strong>{" "}
+                (MIT) for live English transcription; <strong>Silero VAD</strong> (MIT) &amp;{" "}
+                <strong>WebRTC VAD</strong> (BSD-3-Clause) for speech detection;{" "}
+                <strong>Kokoro-82M</strong> (hexgrad, Apache-2.0), <strong>kokoro-onnx</strong>{" "}
+                (thewh1teagle, MIT), and <strong>eSpeak NG</strong> (GPL-3.0) for interviewer voice
+                synthesis.
+              </p>
+            </div>
+            <div className="card" data-reveal style={{ ["--d" as string]: "60ms" }}>
+              <h3>Camera, Framing &amp; Coaching</h3>
+              <p>
+                <strong>Google MediaPipe Face Landmarker</strong> (Apache-2.0) for on-device face,
+                gaze, and expression landmarks; <strong>DeepFashion2</strong> (Ge et al., CVPR 2019 —
+                non-commercial research dataset) &amp; <strong>YOLOv8n-DeepFashion2</strong> for
+                optional pre-session framing/outfit checks; <strong>Google Gemini API</strong> for
+                adaptive questions and debriefs.
+              </p>
+            </div>
+            <div className="card" data-reveal style={{ ["--d" as string]: "120ms" }}>
+              <h3>Web, Backend &amp; Typography</h3>
+              <p>
+                Built with <strong>Next.js</strong>, <strong>React</strong>, <strong>FastAPI</strong>,{" "}
+                <strong>Uvicorn</strong>, <strong>OpenCV</strong> (Apache-2.0),{" "}
+                <strong>ONNX Runtime</strong> (MIT), and <strong>Supabase</strong> for private
+                authentication and saved history. Typeset in <strong>Inter</strong> and{" "}
+                <strong>Instrument Serif</strong> (SIL OFL 1.1).
+              </p>
+            </div>
+            <div className="card" data-reveal style={{ ["--d" as string]: "180ms" }}>
+              <h3>Hackathon &amp; License</h3>
+              <p>
+                Originally built for the <strong>YTL AI Lab Hackathon</strong>. Released under the{" "}
+                <strong>PolyForm Noncommercial 1.0.0</strong> license — free for personal and
+                non-commercial interview practice.
+              </p>
+            </div>
+          </div>
         </div>
       </section>
 

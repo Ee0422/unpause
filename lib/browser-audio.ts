@@ -229,7 +229,7 @@ export class BrowserMicStreamer {
             offset += part.length;
           }
         }
-        await fetch("/api/video-coach/audio-chunk", {
+        const res = await fetch("/api/video-coach/audio-chunk", {
           method: "POST",
           headers: {
             "Content-Type": "application/octet-stream",
@@ -237,7 +237,10 @@ export class BrowserMicStreamer {
             "X-TTS-Playing": batchGated ? "1" : "0",
           },
           body: merged.buffer as ArrayBuffer,
-        }).catch(() => { });
+        }).catch(() => null);
+        if (res && res.status === 429) {
+          await new Promise((resolve) => setTimeout(resolve, 400));
+        }
       }
     } finally {
       this.sending = false;

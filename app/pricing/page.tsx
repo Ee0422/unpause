@@ -1,36 +1,36 @@
 import { CtaBand, FaqItem, SectionHead } from "@/components/ui";
 
 const includes = [
-  "Three questions per session, each with a diagnosis and a retry",
-  "A warm-up before every session to set your baseline",
-  "Audio detection for pauses, fading volume, rushing and filler words",
-  "Optional video module: your face as a mirror, on your device",
-  "A private record of every answer and its timing, visible only to you",
-  "A session summary you can review after every run",
-  "Retry any answer, at your own pace, as many times as you want",
-  "Free in full for non-commercial use, forever during the hackathon",
+  "1-on-1 adaptive interviews tailored to your role, resume, or key terms",
+  "Free practice mode with progressive follow-ups from your own words",
+  "Natural interviewer voice options plus live notes as you speak",
+  "Optional camera mirror with eye-contact, tension, and framing checks",
+  "Instant per-answer feedback and unlimited retries at your own pace",
+  "A full post-session debrief with stronger answer rewrites",
+  "Private saved history with Google or email sign-in — visible only to you",
+  "Free for personal, non-commercial use (PolyForm Noncommercial 1.0.0)",
 ];
 
 const accessFaqs = [
   {
     q: "Is there really no paid tier?",
-    a: "Really. Unpause was built for the YTL AI Lab Hackathon and is free in full. There is no paid tier, no trial, no card, and no plan to sell anything.",
+    a: "Really. Unpause was built for the YTL AI Lab Hackathon and is free for personal, non-commercial practice. There is no paid tier, no trial, and no card required.",
   },
   {
     q: "Can I use it commercially?",
-    a: "Non-commercial use is what it is built for: candidates practising for their own interviews. If you want to embed it in a commercial product, talk to us.",
+    a: "Non-commercial practice is what it is built for: candidates preparing for their own interviews. Commercial use is not covered under the PolyForm Noncommercial license.",
   },
   {
     q: "Why is a coach like this free?",
-    a: "Because the point of the hackathon build is to prove the loop works: detect, analyse, feedback, retry. Charging for it would change who it serves.",
+    a: "Because candidates preparing under pressure should not have to pay just to practise speaking clearly and getting honest feedback.",
   },
   {
     q: "What happens after the hackathon?",
-    a: "The code and the design stay open. If it grows, it stays a self-practice tool for candidates, never a screening tool for anyone else.",
+    a: "The code and design remain open for non-commercial use. Unpause stays a self-practice tool for candidates — never a screening tool for employers.",
   },
   {
     q: "Do I need an account?",
-    a: "The practice room sits behind a login so your answers stay private to you. Signing up needs a name, an email and eight characters or more.",
+    a: "Signing in (with Google or email and password) keeps your practice history and debriefs private to you so you can review them later.",
   },
 ];
 
@@ -100,10 +100,10 @@ export default function Pricing() {
           />
           <div className="card-grid">
             <div className="card" data-reveal>
-              <h3>No score</h3>
+              <h3>No pass-or-fail rating</h3>
               <p>
-                There is no number attached to you anywhere in the product. A score would make it a
-                judge, and Unpause is a mirror.
+                Helpful delivery stats are only there for your own reflection — never as an exam
+                grade or something used to rank you.
               </p>
             </div>
             <div className="card" data-reveal style={{ ["--d" as string]: "60ms" }}>

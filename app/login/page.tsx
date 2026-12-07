@@ -42,20 +42,20 @@ export default function Login() {
               Your room, <em>nobody else's.</em>
             </h2>
             <p className="lede">
-              Everything in here is private to you, and one click deletes all of it.
+              Everything in here is private to you, and you can delete your saved debriefs anytime.
             </p>
             <div className="aside-list">
               <div className="aside-item">
                 <span className="tick" style={{ marginTop: 4 }}>✓</span>
-                <span>Only you can see your answers and diagnoses.</span>
+                <span>Only you can see your answers and debriefs.</span>
               </div>
               <div className="aside-item">
                 <span className="tick" style={{ marginTop: 4 }}>✓</span>
-                <span>One HttpOnly session cookie, and nothing else.</span>
+                <span>Private to your account — no ad trackers or sharing.</span>
               </div>
               <div className="aside-item">
                 <span className="tick" style={{ marginTop: 4 }}>✓</span>
-                <span>Your session records are saved for you, and only you.</span>
+                <span>Your voice and video are never recorded or stored.</span>
               </div>
             </div>
           </div>

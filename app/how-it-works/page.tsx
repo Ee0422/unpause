@@ -4,43 +4,43 @@ import { Card, CtaBand, SectionHead } from "@/components/ui";
 const steps = [
   {
     num: "01",
-    title: "Detect, on your device",
+    title: "Set your role and format",
     children:
-      "While you answer, the coach measures pauses, volume, speed and filler words against your own baseline. All of it happens on your device. Raw audio never leaves it.",
+      "Type the role you are preparing for, optionally add resume notes or key terms, and pick either a 1-on-1 interview or open Free practice.",
   },
   {
     num: "02",
-    title: "Analyse, only when it matters",
+    title: "Answer out loud with live notes",
     children:
-      "Nothing is analysed in real time as you speak. When a signal stands out, a short text snippet and a few numbers go to the model, and it looks for one cause.",
+      "Your interviewer asks each question out loud. As you speak, your words appear in Live notes and gentle delivery checks track your pace and pauses.",
   },
   {
     num: "03",
-    title: "Feedback, a second later",
+    title: "Stay steady on camera (optional)",
     children:
-      "One plain sentence names what broke and one move fixes it. No score, no percentages, no dashboard. If the evidence is thin, it says it doesn't know.",
+      "Your camera checks eye contact and facial tension right in your browser. Hide your self-view if it distracts you, or switch the camera off anytime.",
   },
   {
     num: "04",
-    title: "Retry the same question",
+    title: "Instant feedback, retry, or follow-up",
     children:
-      "The same question comes back and you answer it again, at your own pace, with the cause in mind while it is still fresh. Your time on each attempt is recorded.",
+      "Right after each answer, see what landed well and what to sharpen. Retry the same question or answer a follow-up built from your own words.",
   },
   {
     num: "05",
-    title: "A follow-up built from your own words",
+    title: "Review your full debrief",
     children:
-      "If the retry clears the flag, the coach asks a follow-up drawn from what you just said. The next question is yours, not a script.",
+      "At the end, read an overall summary, stronger ways to phrase your answers, and optional delivery details — saved privately to your account.",
   },
 ];
 
 const signals = [
-  { title: "Long pauses", children: "Measured against your normal pause, not a generic threshold." },
-  { title: "A voice that fades", children: "Volume dropping mid-answer, relative to how you started." },
-  { title: "Sudden rushing", children: "A sharp change of pace, measured against your own speed." },
-  { title: "Filler words", children: "Noted for context. Never scored, never counted against you." },
-  { title: "Broken structure", children: "A story that never reaches what changed because of it." },
-  { title: "Optional: your face", children: "Confidence drops read on-device, shown only to you." },
+  { title: "Long pauses", children: "Notices when you freeze mid-thought so you know where to add a clear bridge." },
+  { title: "A voice that fades", children: "Notices when your volume trails off at the end of a key point." },
+  { title: "Sudden rushing", children: "Spots when you speed through an uncomfortable part of your story." },
+  { title: "Filler words", children: "Highlighted gently in your live notes so you can spot patterns and pause instead." },
+  { title: "Broken structure", children: "Finds answers that describe the work without landing the outcome." },
+  { title: "Optional: your face", children: "Live eye-contact and tension cues checked in your browser, shown only to you." },
 ];
 
 const goodFor = [
@@ -108,7 +108,7 @@ export default function HowItWorks() {
                 The camera is <em>a mirror.</em>
               </>
             }
-            lede="The video module is off by default. When it is on, your face and your live script sit side by side, and nothing the camera sees is stored or sent."
+            lede="The camera is optional and can be turned off anytime in Settings (or click Hide me to remove your self-view). Nothing the camera sees is ever recorded or stored."
           />
           <div className="card-grid grid-two">
             <div className="card sweep-host" data-reveal>
@@ -184,19 +184,19 @@ export default function HowItWorks() {
             eyebrow="Two modes"
             title={
               <>
-                Two modes, <em>one loop.</em>
+                Two ways to practise, <em>one calm loop.</em>
               </>
             }
-            lede="Spoken answers only, because interviews are spoken. The coach listens while you answer out loud and hears what a transcript loses."
+            lede="Choose a structured 1-on-1 interview or open-ended free practice — both give spoken follow-ups and a full debrief."
           />
           <div className="card-grid grid-two">
-            <Card title="The live script">
-              "What you said, as you say it, beside your camera. It is the ground truth every
-              diagnosis is built from."
+            <Card title="1-on-1 interview">
+              Tailored questions built around your role and optional resume, with spoken follow-ups
+              that dig into what you just said.
             </Card>
-            <Card title="Your own clock">
-              "No fixed duration. Take the time you need on every answer; how long you actually
-              spoke is recorded and shown back to you."
+            <Card title="Free practice">
+              Start with an open pitch or story on your own terms, then answer progressive
+              follow-up questions based on your response.
             </Card>
           </div>
         </div>
@@ -241,7 +241,7 @@ export default function HowItWorks() {
             The loop is yours to try, <em>at your own pace.</em>
           </>
         }
-        sub="Free in full. No card. Detection runs on your device."
+        sub="Free in full. No card. Your voice and video are never recorded."
       />
     </>
   );

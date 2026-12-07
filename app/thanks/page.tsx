@@ -22,8 +22,8 @@ export async function Greeting({ searchParams }: { searchParams: Promise<{ name?
           You're in, <em>{first}.</em>
         </h1>
         <p className="lede" style={{ margin: "20px auto 36px" }}>
-          The practice room starts with a warm-up: a few easy seconds of speaking. It sets your
-          baseline, and then the real questions begin, at your own pace.
+          Pick your role, answer out loud at your own pace, and get clear feedback after every
+          question.
         </p>
         <div className="button-row" style={{ justifyContent: "center" }}>
           <Link href="/dashboard" className="btn btn-solid">
@@ -34,7 +34,7 @@ export async function Greeting({ searchParams }: { searchParams: Promise<{ name?
           </Link>
         </div>
         <p className="small-print" style={{ marginTop: 24 }}>
-          Detection runs on your device; raw audio never leaves it.
+          Your voice and video are never recorded or stored.
         </p>
       </div>
     </div>

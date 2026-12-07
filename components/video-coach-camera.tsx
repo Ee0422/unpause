@@ -666,9 +666,32 @@ export default function VideoCoachCamera({
         </div>
       </div>
 
-      {/* Hidden-by-default signal inspector (toggle with D key) */}
+      {/* Toggleable live face & gaze signal inspector (D key or click) */}
+      {phase === "live" && bridgeStatus === "online" && camStatus === "ready" && (
+        <button
+          type="button"
+          className={`vc-btn vc-face-toggle${showDetails ? " active" : ""}`}
+          onClick={() => setShowDetails((v) => !v)}
+          aria-pressed={showDetails}
+          title="Toggle live face & gaze signal breakdown (D)"
+        >
+          {showDetails ? "Face analysis: On (D)" : "Press D: Face analysis"}
+        </button>
+      )}
+
       {showDetails && bridgeStatus === "online" && phase === "live" && (
-        <div className="vc-panel">
+        <div className="vc-panel" role="region" aria-label="Live face analysis">
+          <div className="vc-panel-head">
+            <span>Face analysis</span>
+            <button
+              type="button"
+              className="vc-panel-close"
+              onClick={() => setShowDetails(false)}
+              aria-label="Hide face analysis"
+            >
+              Hide (D)
+            </button>
+          </div>
           <div className="vc-bars">
             {(["smile", "distress", "neutral"] as const).map((key) => {
               const pct = clampPct(expr?.[key]);

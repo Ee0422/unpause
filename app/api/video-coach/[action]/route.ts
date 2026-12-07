@@ -30,6 +30,15 @@ const POST_TARGETS: Record<string, string> = {
   "turn-finish": "/interview/turn-finish",
 };
 
+const AUTH_ATTRIBUTED_PATHS = new Set([
+  "/session/start",
+  "/session/end",
+  "/interview/plan",
+  "/interview/turn-finish",
+  "/interview/parse-resume",
+  "/outfit-check",
+]);
+
 function offlineResponse() {
   return Response.json(
     {
@@ -44,21 +53,28 @@ function offlineResponse() {
 
 async function forward(method: "GET" | "POST", targetPath: string, req?: NextRequest) {
   try {
-    // Attribute usage to the signed-in user when a session exists.
-    try {
-      const supabase = await createClient();
-      const { data } = await supabase.auth.getUser();
-      if (data.user?.id) {
-        req?.headers.set("X-User-Id", data.user.id);
-      }
-    } catch {
-      // Anonymous callers proceed without identity.
-    }
-
     const headers: Record<string, string> = {};
     if (BRIDGE_TOKEN) {
       headers["X-Internal-Token"] = BRIDGE_TOKEN;
     }
+
+    // Attribute usage to the signed-in user on lifecycle/LLM endpoints without adding
+    // an external auth round-trip to high-frequency audio/video streaming chunks.
+    const authConfigured =
+      Boolean(process.env.NEXT_PUBLIC_SUPABASE_URL) &&
+      Boolean(process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY);
+    if (authConfigured && AUTH_ATTRIBUTED_PATHS.has(targetPath)) {
+      try {
+        const supabase = await createClient();
+        const { data } = await supabase.auth.getUser();
+        if (data.user?.id) {
+          headers["X-User-Id"] = data.user.id;
+        }
+      } catch {
+        // Anonymous callers proceed without identity.
+      }
+    }
+
     const forwardedFor = req?.headers.get("x-forwarded-for");
     if (forwardedFor) {
       headers["X-Forwarded-For"] = forwardedFor;
@@ -66,10 +82,6 @@ async function forward(method: "GET" | "POST", targetPath: string, req?: NextReq
     const sessionId = req?.headers.get("x-session-id");
     if (sessionId) {
       headers["X-Session-Id"] = sessionId;
-    }
-    const userId = req?.headers.get("x-user-id");
-    if (userId) {
-      headers["X-User-Id"] = userId;
     }
     const ttsPlaying = req?.headers.get("x-tts-playing");
     if (ttsPlaying) {

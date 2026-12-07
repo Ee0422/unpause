@@ -10,7 +10,7 @@ import {
   fmtDateLabel,
   isAuthConfigured,
   loadHistory,
-  loadHistoryFromCloud,
+  mapCloudSessionsToDebriefs,
   persistHistory,
   questionCount,
   type SavedDebrief,
@@ -46,36 +46,7 @@ export default function History() {
       if (cancelled) return;
       setSignedIn(true);
       const sessions = Array.isArray(data?.sessions) ? data.sessions : [];
-      const list: SavedDebrief[] = sessions.map((s: any) => ({
-        id: String(s.id),
-        createdAt: String(s.created_at),
-        role: String(s.role ?? "Practice interview"),
-        summary: {
-          debrief: s.debriefs
-            ? {
-                overall_impression: s.debriefs.overall_impression ?? "",
-                strengths: s.debriefs.strengths ?? [],
-                priorities: s.debriefs.priorities ?? [],
-                per_question: (s.interview_turns ?? []).map((t: any) => ({
-                  question: t.question,
-                  answer_text: t.answer_text ?? "",
-                  followup_question: t.followup_question ?? undefined,
-                  followup_answer: t.followup_answer ?? undefined,
-                  followups: t.followups ?? [],
-                  tags: t.tags ?? [],
-                  delivery: t.delivery ?? undefined,
-                  feedback: t.feedback ?? undefined,
-                })),
-              }
-            : null,
-          audio: {
-            session_score: s.debriefs?.scores ?? null,
-            latest_metrics: s.debriefs?.metrics ?? null,
-            transcript_text: s.debriefs?.transcript_text ?? null,
-          },
-          review: s.debriefs?.video_review ?? null,
-        },
-      }));
+      const list = mapCloudSessionsToDebriefs(sessions);
       setItems(list);
       const wanted = new URLSearchParams(window.location.search).get("id");
       setSelectedId(list.find((d) => d.id === wanted)?.id ?? list[0]?.id ?? null);
@@ -88,6 +59,26 @@ export default function History() {
   const select = (id: string) => {
     setSelectedId(id);
     window.history.replaceState(null, "", `/history?id=${encodeURIComponent(id)}`);
+  };
+
+  const deleteOne = async (id: string) => {
+    if (!window.confirm("Delete this saved debrief? This cannot be undone.")) return;
+    if (signedIn) {
+      const ok = await deleteSessionFromCloud(id);
+      if (!ok) return;
+    }
+    const nextList = (items ?? []).filter((d) => d.id !== id);
+    if (!signedIn) {
+      persistHistory(nextList);
+    }
+    setItems(nextList);
+    const nextSelected = selectedId === id ? (nextList[0]?.id ?? null) : selectedId;
+    setSelectedId(nextSelected);
+    window.history.replaceState(
+      null,
+      "",
+      nextSelected ? `/history?id=${encodeURIComponent(nextSelected)}` : "/history"
+    );
   };
 
   const clearAll = async () => {
@@ -124,7 +115,7 @@ export default function History() {
         <section className="dash-start">
           <div>
             <h2>No debriefs yet</h2>
-            <p>Finish a practice interview and its written debrief is saved here, in this browser.</p>
+            <p>Finish a practice interview and its written debrief is saved here so you can review it anytime.</p>
           </div>
           <Link href="/practice" className="btn btn-solid">
             Start an interview
@@ -165,6 +156,13 @@ export default function History() {
                     {selected.role} · {fmtDateLabel(selected.createdAt)}
                   </span>
                   <div className="st-turn-links">
+                    <button
+                      type="button"
+                      className="st-text-btn"
+                      onClick={() => deleteOne(selected.id)}
+                    >
+                      Delete
+                    </button>
                     <button
                       type="button"
                       className="dd-trigger"

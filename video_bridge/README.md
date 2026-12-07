@@ -6,11 +6,12 @@ Isolated FastAPI backend powering live browser microphone audio, speech recognit
 
 **Prerequisites:** Node.js 18+, Python 3.10–3.13, and Git LFS (`git lfs install`).
 
-1. **Pull this branch and download camera models (Git LFS):**
+1. **Pull `main` and download camera models (Git LFS):**
 
 ```powershell
 git fetch origin
-git checkout feat/web-video-integration
+git checkout main
+git pull origin main
 git lfs pull
 ```
 
@@ -66,6 +67,7 @@ Then run `npm run dev` (or point `VIDEO_BRIDGE_URL` to your container URL) and o
 
 1. **Python Backend Container (`Dockerfile` at repo root):**
    - Deploy to a persistent container host with **2 GB+ RAM** (Railway, Fly.io, Render, or a VPS).
-   - Set environment variable `GEMINI_API_KEY` (and optionally `UNPAUSE_CORS_ORIGINS=https://your-vercel-domain.vercel.app`).
+   - Set environment variable `GEMINI_API_KEY`, `UNPAUSE_INTERNAL_TOKEN` (shared secret checked on every non-`/health` request), and `UNPAUSE_CORS_ORIGINS=https://your-vercel-domain.vercel.app`.
+   - Optional rate-limit tuning env vars: `UNPAUSE_MAX_FRAME_REQ_PER_MIN` (default `600`), `UNPAUSE_MAX_AUDIO_REQ_PER_MIN` (default `900`), `UNPAUSE_MAX_LLM_REQ_PER_MIN` (default `40`), `UNPAUSE_MAX_TTS_REQ_PER_MIN` (default `90`).
 2. **Next.js Frontend (Vercel / Node host):**
-   - Set `VIDEO_BRIDGE_URL=https://your-python-backend-url` so `/api/video-coach/*` proxies directly to your hosted Python backend.
+   - Set `VIDEO_BRIDGE_URL=https://your-python-backend-url` and `VIDEO_BRIDGE_TOKEN` (matching `UNPAUSE_INTERNAL_TOKEN`) so `/api/video-coach/*` proxies securely with `X-User-Id` attribution.
