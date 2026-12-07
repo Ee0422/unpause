@@ -160,6 +160,7 @@ export function isAuthConfigured(): boolean {
 export interface CloudSaveResult {
   ok: boolean;
   id?: string;
+  unauthorized?: boolean;
   error?: string;
 }
 
@@ -187,7 +188,11 @@ export async function saveSessionToCloud(
     });
     const data = await res.json();
     if (!res.ok || !data?.ok) {
-      return { ok: false, error: data?.error ?? "Could not save the session." };
+      return {
+        ok: false,
+        unauthorized: res.status === 401,
+        error: data?.error ?? "Could not save the session.",
+      };
     }
     return { ok: true, id: data.id };
   } catch {

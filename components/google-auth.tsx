@@ -35,11 +35,20 @@ export function GoogleButton({ label }: { label: string }) {
     }
     try {
       const supabase = createClient();
-      const next = searchParams.get("redirectTo") ?? "/dashboard";
+      const rawNext = searchParams.get("redirectTo") ?? "";
+      const safeNext =
+        rawNext.startsWith("/") && !rawNext.startsWith("//") && !rawNext.includes("\\")
+          ? rawNext
+          : "";
+      if (safeNext && safeNext !== "/dashboard") {
+        document.cookie = `unpause_auth_next=${encodeURIComponent(safeNext)}; Path=/; Max-Age=600; SameSite=Lax`;
+      } else {
+        document.cookie = "unpause_auth_next=; Path=/; Max-Age=0; SameSite=Lax";
+      }
       const { error } = await supabase.auth.signInWithOAuth({
         provider: "google",
         options: {
-          redirectTo: `${location.origin}/auth/callback?next=${encodeURIComponent(next)}`,
+          redirectTo: `${location.origin}/auth/callback`,
         },
       });
       if (error) {

@@ -45,7 +45,7 @@ export default function Dashboard() {
     (async () => {
       const res = await fetch("/api/sessions", { cache: "no-store" });
       if (res.status === 401) {
-        if (!cancelled) setHistory([]);
+        if (!cancelled) setHistory(loadHistory());
         return;
       }
       const data = await res.json();

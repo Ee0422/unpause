@@ -1374,6 +1374,15 @@ class SessionManager:
         with self._lock:
             return len(self._sessions)
 
+    def active_audio_count(self, exclude_session_id: str | None = None) -> int:
+        excluded = _sanitize_session_id(exclude_session_id) if exclude_session_id else None
+        with self._lock:
+            return sum(
+                1
+                for key, sess in self._sessions.items()
+                if key != excluded and (sess.audio_active or sess.audio.is_running)
+            )
+
     def health_probe(self) -> dict[str, Any]:
         tts_status = get_tts_engine().status()
         shared = self.shared
@@ -1540,7 +1549,7 @@ def create_app(
         path = request.url.path
         if path in ("/frame", "/audio/chunk"):
             # Separate per-session buckets so live camera (~240/min) and 192ms mic PCM
-            # (~313/min) never starve each other or trip 429 during normal sessions.
+            # (~313/min) never starve each other, plus an IP-wide cap to block session-id rotation.
             sess_key = _sanitize_session_id(request.headers.get("x-session-id") or "anon")
             stream_override = (os.getenv("UNPAUSE_MAX_STREAM_REQ_PER_MIN") or "").strip()
             if path == "/frame":
@@ -1551,7 +1560,10 @@ def create_app(
                 default_limit = max(900, int(stream_override)) if stream_override.isdigit() else 900
                 limit = _env_int("UNPAUSE_MAX_AUDIO_REQ_PER_MIN", default_limit)
                 bucket_key = f"audio:{client_ip}:{sess_key}"
-            if not rate_limiter.allow(bucket_key, limit, 60.0):
+            ip_stream_limit = _env_int("UNPAUSE_MAX_IP_STREAM_REQ_PER_MIN", 1800)
+            if not rate_limiter.allow(bucket_key, limit, 60.0) or not rate_limiter.allow(
+                f"stream_ip:{client_ip}", ip_stream_limit, 60.0
+            ):
                 return Response(
                     content=json.dumps(
                         {"ok": False, "error": "Rate limit exceeded. Please wait a moment and try again."}
@@ -1559,6 +1571,39 @@ def create_app(
                     status_code=429,
                     media_type="application/json",
                     headers={"Retry-After": "10"},
+                )
+        elif path == "/session/start":
+            limit = _env_int("UNPAUSE_MAX_SESSION_START_PER_MIN", 12)
+            if not rate_limiter.allow(f"start:{client_ip}", limit, 60.0):
+                return Response(
+                    content=json.dumps(
+                        {"ok": False, "error": "Too many sessions started. Please wait a moment and try again."}
+                    ).encode("utf-8"),
+                    status_code=429,
+                    media_type="application/json",
+                    headers={"Retry-After": "30"},
+                )
+        elif path == "/session/end":
+            limit = _env_int("UNPAUSE_MAX_SESSION_END_PER_MIN", 12)
+            if not rate_limiter.allow(f"end:{client_ip}", limit, 60.0):
+                return Response(
+                    content=json.dumps(
+                        {"ok": False, "error": "Rate limit exceeded. Please wait a moment and try again."}
+                    ).encode("utf-8"),
+                    status_code=429,
+                    media_type="application/json",
+                    headers={"Retry-After": "30"},
+                )
+        elif path == "/outfit-check":
+            limit = _env_int("UNPAUSE_MAX_OUTFIT_REQ_PER_MIN", 20)
+            if not rate_limiter.allow(f"outfit:{client_ip}", limit, 60.0):
+                return Response(
+                    content=json.dumps(
+                        {"ok": False, "error": "Rate limit exceeded. Please wait a moment and try again."}
+                    ).encode("utf-8"),
+                    status_code=429,
+                    media_type="application/json",
+                    headers={"Retry-After": "20"},
                 )
         elif path in ("/interview/plan", "/interview/turn-finish", "/interview/parse-resume"):
             limit = _env_int("UNPAUSE_MAX_LLM_REQ_PER_MIN", 40)
@@ -1664,6 +1709,17 @@ def create_app(
     @app.post("/session/start")
     async def session_start(request: Request) -> Response:
         body = await _read_json_body(request)
+        if body.get("audio_enabled", True):
+            max_audio = _env_int("UNPAUSE_MAX_CONCURRENT_AUDIO_SESSIONS", 8)
+            sid = _sanitize_session_id(request.headers.get("x-session-id"))
+            if max_audio > 0 and manager.active_audio_count(exclude_session_id=sid) >= max_audio:
+                return _json_response(
+                    {
+                        "ok": False,
+                        "error": "The practice server is busy right now. Please try again in a moment.",
+                    },
+                    status_code=429,
+                )
         user_id = (request.headers.get("x-user-id") or "").strip()
         if user_id:
             logger.info("session started for user %s", user_id)

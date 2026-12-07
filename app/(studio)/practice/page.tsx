@@ -795,6 +795,11 @@ export default function PracticeRoom() {
         setStartError("The interview service is offline. Start it on your computer, then retry.");
         return;
       }
+      if (startData?.ok === false) {
+        micRef.current?.stop();
+        setStartError(startData.error || "Could not start your interview right now.");
+        return;
+      }
       if (startData?.audio && startData.audio.ok === false) {
         micRef.current?.stop();
         setStartError(startData.audio.error || "Could not start speech analysis.");
@@ -1005,6 +1010,22 @@ export default function PracticeRoom() {
                 };
                 setSavedDebriefs((prev) => [entry, ...prev]);
                 setActiveSavedId(entry.id);
+              } else if (saveRes.unauthorized) {
+                const entry: SavedDebrief = {
+                  id: `${Date.now()}`,
+                  createdAt: new Date().toISOString(),
+                  role: role.trim() || (mode === "free" ? "Free practice" : "Practice interview"),
+                  summary: nextSummary,
+                };
+                const updated = [entry, ...loadHistory()].slice(0, MAX_SAVED_DEBRIEFS);
+                persistHistory(updated);
+                setSavedDebriefs(updated);
+                setActiveSavedId(entry.id);
+                if (mountedRef.current) {
+                  setSaveNotice(
+                    "Saved in this browser · Sign in anytime to sync debriefs to your account."
+                  );
+                }
               } else if (mountedRef.current) {
                 setSaveNotice(saveRes.error ?? "Could not save this session.");
               }

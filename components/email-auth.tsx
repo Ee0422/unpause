@@ -33,7 +33,13 @@ export function EmailPasswordForm({
       const supabase = createClient();
 
       if (mode === "signup") {
-        const { data, error } = await supabase.auth.signUp({ email, password });
+        const { data, error } = await supabase.auth.signUp({
+          email,
+          password,
+          options: {
+            emailRedirectTo: `${location.origin}/auth/callback`,
+          },
+        });
         if (error) {
           setError(prettyError(error.message));
           setLoading(false);

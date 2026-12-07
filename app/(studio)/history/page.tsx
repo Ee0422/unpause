@@ -38,7 +38,10 @@ export default function History() {
       if (res.status === 401) {
         if (!cancelled) {
           setSignedIn(false);
-          setItems([]);
+          const list = loadHistory();
+          setItems(list);
+          const wanted = new URLSearchParams(window.location.search).get("id");
+          setSelectedId(list.find((d) => d.id === wanted)?.id ?? list[0]?.id ?? null);
         }
         return;
       }

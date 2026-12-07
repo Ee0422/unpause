@@ -1,13 +1,19 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 
-const PROTECTED_PATHS = ["/dashboard", "/practice", "/history"];
-
 export async function updateSession(request: NextRequest) {
   // Without Supabase env vars the auth layer is disabled: everything renders,
   // nothing is protected. The pages themselves guard their Supabase calls.
   if (!process.env.NEXT_PUBLIC_SUPABASE_URL || !process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY) {
     return NextResponse.next({ request });
+  }
+
+  // If Supabase ever falls back to Site URL (`/?code=...`) instead of `/auth/callback`,
+  // forward the PKCE code to `/auth/callback` so sign-in still completes cleanly.
+  if (request.nextUrl.pathname === "/" && request.nextUrl.searchParams.has("code")) {
+    const callbackUrl = request.nextUrl.clone();
+    callbackUrl.pathname = "/auth/callback";
+    return NextResponse.redirect(callbackUrl);
   }
 
   let supabaseResponse = NextResponse.next({ request });
@@ -36,23 +42,16 @@ export async function updateSession(request: NextRequest) {
   const { data } = await supabase.auth.getClaims();
   const user = data?.claims;
 
-  const isProtectedPage = PROTECTED_PATHS.some(
-    (p) => request.nextUrl.pathname === p || request.nextUrl.pathname.startsWith(`${p}/`)
-  );
-  const isProtectedApi = request.nextUrl.pathname.startsWith("/api/video-coach") ||
-    request.nextUrl.pathname.startsWith("/api/sessions");
+  // Login is optional for practicing (/practice, /dashboard, /history, /api/video-coach/*)
+  // so guests and hackathon judges can try Unpause immediately, while database session
+  // persistence (/api/sessions*) remains strictly locked behind authentication.
+  const isProtectedApi = request.nextUrl.pathname.startsWith("/api/sessions");
 
   if (!user && isProtectedApi) {
     return NextResponse.json(
-      { error: "Sign in to use the coaching API." },
+      { error: "Sign in to access saved sessions." },
       { status: 401 }
     );
-  }
-  if (!user && isProtectedPage) {
-    const url = request.nextUrl.clone();
-    url.pathname = "/login";
-    url.searchParams.set("redirectTo", request.nextUrl.pathname);
-    return NextResponse.redirect(url);
   }
 
   return supabaseResponse;
