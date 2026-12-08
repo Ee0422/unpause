@@ -398,18 +398,6 @@ export default function PracticeRoom() {
             gemini: Boolean(h.llm_providers.gemini),
           });
         }
-        let hasSavedProvider = false;
-        try {
-          const savedProv = window.localStorage.getItem(LLM_PROVIDER_STORAGE_KEY);
-          hasSavedProvider = savedProv === "ilmu" || savedProv === "gemini";
-        } catch {}
-        if (
-          !hasSavedProvider &&
-          (h?.default_llm_provider === "ilmu" || h?.default_llm_provider === "gemini")
-        ) {
-          setLlmProvider(h.default_llm_provider);
-          llmProviderRef.current = h.default_llm_provider;
-        }
         const vRes = await fetch("/api/video-coach/voices", {
           cache: "no-store",
           headers: { "X-Session-Id": sid },
@@ -1820,7 +1808,7 @@ export default function PracticeRoom() {
 
             {startError && <p className="ac-error">{startError}</p>}
 
-            <div className="button-row" style={{ alignItems: "center" }}>
+            <div className="button-row" style={{ alignItems: "center", justifyContent: "flex-start" }}>
               <button
                 type="button"
                 className="btn btn-solid"
