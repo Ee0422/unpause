@@ -419,8 +419,13 @@ def _strip_json_fences(text: str) -> str:
     return stripped.strip()
 
 
-def _maybe_polish_with_llm(review: dict[str, Any], anomalies: list[dict[str, Any]]) -> dict[str, Any]:
-    """Optionally polish overall_impression & improvements using .env LLM credentials."""
+def _maybe_polish_with_llm(
+    review: dict[str, Any],
+    anomalies: list[dict[str, Any]],
+    *,
+    llm_provider: str | None = None,
+) -> dict[str, Any]:
+    """Optionally polish overall_impression & improvements using ILMU / Gemini / LLM env credentials."""
     try:
         from dotenv import load_dotenv
 
@@ -428,15 +433,11 @@ def _maybe_polish_with_llm(review: dict[str, Any], anomalies: list[dict[str, Any
     except ImportError:
         pass
 
-    api_key = (os.getenv("LLM_API_KEY") or os.getenv("GEMINI_API_KEY") or "").strip()
-    if not api_key:
+    explicit_llm_key = (os.getenv("LLM_API_KEY") or "").strip()
+    ilmu_key = (os.getenv("ILMU_API_KEY") or "").strip()
+    gemini_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+    if not explicit_llm_key and not ilmu_key and not gemini_key:
         return review
-
-    model = (
-        os.getenv("LLM_MODEL")
-        or ("gemini-2.5-flash" if os.getenv("GEMINI_API_KEY") and not os.getenv("LLM_API_KEY") else "gpt-4o-mini")
-    ).strip()
-    base_url = (os.getenv("LLM_BASE_URL") or "https://api.openai.com/v1").strip()
 
     compact = {
         "stats": review["stats"],
@@ -464,44 +465,96 @@ def _maybe_polish_with_llm(review: dict[str, Any], anomalies: list[dict[str, Any
         '"improvements": [{"title": "...", "interviewer_note": "...", "next_move": "..."}]}'
     )
 
-    try:
-        parsed: dict[str, Any] | None = None
-        if model.lower().startswith("gemini"):
-            from google import genai
-            from google.genai import types
+    def _call_openai_compat(key: str, model: str, base_url: str) -> dict[str, Any] | None:
+        body = json.dumps(
+            {
+                "model": model,
+                "temperature": 0.3,
+                "response_format": {"type": "json_object"},
+                "messages": [
+                    {"role": "system", "content": "Respond with valid JSON only."},
+                    {"role": "user", "content": prompt},
+                ],
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            base_url.rstrip("/") + "/chat/completions",
+            data=body,
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        out = json.loads(_strip_json_fences(payload["choices"][0]["message"]["content"]))
+        return out if isinstance(out, dict) else None
 
-            client = genai.Client(api_key=api_key)
-            resp = client.models.generate_content(
-                model=model,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    temperature=0.3,
-                ),
-            )
-            parsed = json.loads(_strip_json_fences(resp.text or "{}"))
-        else:
-            body = json.dumps(
-                {
-                    "model": model,
+    def _call_gemini_review(key: str, model: str) -> dict[str, Any] | None:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+        body = json.dumps(
+            {
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": {
+                    "responseMimeType": "application/json",
                     "temperature": 0.3,
-                    "response_format": {"type": "json_object"},
-                    "messages": [
-                        {"role": "system", "content": "Respond with valid JSON only."},
-                        {"role": "user", "content": prompt},
-                    ],
-                }
-            ).encode("utf-8")
-            req = urllib.request.Request(
-                base_url.rstrip("/") + "/chat/completions",
-                data=body,
-                headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=6) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-            parsed = json.loads(_strip_json_fences(payload["choices"][0]["message"]["content"]))
+                    "maxOutputTokens": 450,
+                },
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        cands = payload.get("candidates") or []
+        if not cands:
+            return None
+        parts = ((cands[0].get("content") or {}).get("parts")) or []
+        text = "".join(str(p.get("text") or "") for p in parts).strip()
+        if not text:
+            return None
+        out = json.loads(_strip_json_fences(text))
+        return out if isinstance(out, dict) else None
 
+    parsed: dict[str, Any] | None = None
+    if explicit_llm_key:
+        model = (os.getenv("LLM_MODEL") or "gpt-4o-mini").strip()
+        base_url = (os.getenv("LLM_BASE_URL") or "https://api.openai.com/v1").strip()
+        try:
+            parsed = (
+                _call_gemini_review(explicit_llm_key, model)
+                if model.lower().startswith("gemini")
+                else _call_openai_compat(explicit_llm_key, model, base_url)
+            )
+        except Exception:
+            parsed = None
+    else:
+        chosen = str(llm_provider or "").strip().lower()
+        if chosen not in ("gemini", "ilmu"):
+            chosen = "ilmu" if ilmu_key else "gemini"
+        ilmu_model = (os.getenv("ILMU_FAST_MODEL") or os.getenv("ILMU_MODEL") or "ilmu-mini-v3.3").strip()
+        ilmu_base = (os.getenv("ILMU_BASE_URL") or "https://api.ilmu.ai/v1").strip()
+        gemini_model = (
+            os.getenv("LLM_MODEL")
+            or os.getenv("GEMINI_FAST_MODEL")
+            or "gemini-2.5-flash-lite"
+        ).strip()
+
+        order = ("gemini", "ilmu") if chosen == "gemini" else ("ilmu", "gemini")
+        for prov in order:
+            try:
+                if prov == "ilmu" and ilmu_key:
+                    parsed = _call_openai_compat(ilmu_key, ilmu_model, ilmu_base)
+                elif prov == "gemini" and gemini_key:
+                    parsed = _call_gemini_review(gemini_key, gemini_model)
+                if isinstance(parsed, dict):
+                    break
+            except Exception:
+                parsed = None
+
+    try:
         if isinstance(parsed, dict):
             if isinstance(parsed.get("overall_impression"), str) and parsed["overall_impression"].strip():
                 review["overall_impression"] = parsed["overall_impression"].strip()
@@ -531,6 +584,7 @@ def build_interviewer_review(
     voice_states: list[dict[str, Any]] | None = None,
     duration_ms: int | None = None,
     use_llm: bool = True,
+    llm_provider: str | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Build a human interviewer debrief + sparse fusion-ready anomalies list."""
     anomalies, strength_moments, stats = extract_video_anomalies(
@@ -783,6 +837,6 @@ def build_interviewer_review(
     }
 
     if use_llm and stats["post_cal_frames"] >= 4:
-        review = _maybe_polish_with_llm(review, anomalies)
+        review = _maybe_polish_with_llm(review, anomalies, llm_provider=llm_provider)
 
     return review, anomalies

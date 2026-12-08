@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import os
 import random
 import re
 import threading
+import time
 import urllib.error
 import urllib.request
 from typing import Any
@@ -38,12 +40,18 @@ REVIEW_MODEL_PREFERENCE = (
 
 DEPRECATED_MODELS = {"gemini-2.5-flash"}
 
+ILMU_DEFAULT_BASE_URL = "https://api.ilmu.ai/v1"
+PREFERRED_ILMU_FAST_MODELS = ("ilmu-mini-v3.3", "ilmu-v3.1")
+PREFERRED_ILMU_REVIEW_MODELS = ("ilmu-v3.1", "ilmu-mini-v3.3")
+
 FREE_PRACTICE_MAX_FOLLOWUPS = 6
 ADAPTIVE_MAX_FOLLOWUPS = 1
 FREE_PRACTICE_MAX_CONSECUTIVE_DEPTH = 2
 
 _CACHE_LOCK = threading.Lock()
 _DISCOVERED_MODELS: dict[str, list[str]] = {}
+_ILMU_COOLDOWN_UNTIL = 0.0
+logger = logging.getLogger("unpause.llm")
 
 
 def _load_env() -> None:
@@ -64,8 +72,35 @@ def _get_api_key() -> str:
     return (os.getenv("GEMINI_API_KEY") or "").strip()
 
 
-def is_gemini_configured() -> bool:
+def _get_ilmu_api_key() -> str:
+    _load_env()
+    return (os.getenv("ILMU_API_KEY") or "").strip()
+
+
+def _get_ilmu_base_url() -> str:
+    _load_env()
+    return (os.getenv("ILMU_BASE_URL") or ILMU_DEFAULT_BASE_URL).strip().rstrip("/")
+
+
+def is_ilmu_configured() -> bool:
+    return bool(_get_ilmu_api_key())
+
+
+def is_gemini_key_configured() -> bool:
     return bool(_get_api_key())
+
+
+def is_gemini_configured() -> bool:
+    return bool(_get_ilmu_api_key() or _get_api_key())
+
+
+def normalize_llm_provider(provider: str | None) -> str:
+    cleaned = str(provider or "").strip().lower()
+    if cleaned == "gemini":
+        return "gemini"
+    if cleaned == "ilmu":
+        return "ilmu"
+    return "ilmu" if is_ilmu_configured() else "gemini"
 
 
 def _strip_json_fences(text: str) -> str:
@@ -160,7 +195,91 @@ def select_gemini_models(
     return candidates
 
 
-def _call_gemini_json(
+def _select_ilmu_models(tier: str = "fast") -> list[str]:
+    _load_env()
+    env_override = (
+        os.getenv("ILMU_FAST_MODEL" if tier == "fast" else "ILMU_REVIEW_MODEL")
+        or os.getenv("ILMU_MODEL")
+        or ""
+    ).strip()
+    prefs = PREFERRED_ILMU_FAST_MODELS if tier == "fast" else PREFERRED_ILMU_REVIEW_MODELS
+    candidates: list[str] = []
+    if env_override:
+        candidates.append(env_override)
+    for m in prefs:
+        if m not in candidates:
+            candidates.append(m)
+    return candidates
+
+
+def _call_ilmu_json(
+    prompt: str,
+    *,
+    tier: str = "fast",
+    timeout_s: float = 8.0,
+    max_output_tokens: int = 450,
+    temperature: float = 0.25,
+) -> dict[str, Any] | None:
+    """Invoke YTL AI Labs ILMU (OpenAI-compatible) and parse strict JSON; None on failure."""
+    global _ILMU_COOLDOWN_UNTIL
+    api_key = _get_ilmu_api_key()
+    if not api_key:
+        return None
+    with _CACHE_LOCK:
+        if time.time() < _ILMU_COOLDOWN_UNTIL:
+            return None
+
+    base_url = _get_ilmu_base_url()
+    url = f"{base_url}/chat/completions"
+    effective_timeout = min(float(timeout_s), 7.0 if tier == "fast" else 14.0)
+
+    for model in _select_ilmu_models(tier)[:2]:
+        body = json.dumps(
+            {
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": float(temperature),
+                "max_tokens": int(max_output_tokens),
+                "response_format": {"type": "json_object"},
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=effective_timeout) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            choices = payload.get("choices") or []
+            if not choices:
+                continue
+            msg = choices[0].get("message") or {}
+            text = str(msg.get("content") or "").strip()
+            if not text:
+                continue
+            parsed = json.loads(_strip_json_fences(text))
+            if isinstance(parsed, dict):
+                logger.info("llm ok provider=ilmu model=%s tier=%s", model, tier)
+                return parsed
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 402, 403):
+                with _CACHE_LOCK:
+                    _ILMU_COOLDOWN_UNTIL = time.time() + 300.0
+                logger.warning("llm fallback provider=ilmu status=%s cooldown=300s", exc.code)
+                return None
+            continue
+        except Exception:
+            continue
+
+    return None
+
+
+def _call_gemini_direct_json(
     prompt: str,
     *,
     tier: str = "fast",
@@ -208,6 +327,7 @@ def _call_gemini_json(
                 continue
             parsed = json.loads(_strip_json_fences(text))
             if isinstance(parsed, dict):
+                logger.info("llm ok provider=gemini model=%s tier=%s", model, tier)
                 return parsed
         except urllib.error.HTTPError as exc:
             if exc.code in (400, 404) and idx == 0:
@@ -218,6 +338,53 @@ def _call_gemini_json(
             continue
 
     return None
+
+
+def _call_gemini_json(
+    prompt: str,
+    *,
+    tier: str = "fast",
+    timeout_s: float = 9.0,
+    max_output_tokens: int = 450,
+    temperature: float = 0.25,
+    provider: str | None = None,
+) -> dict[str, Any] | None:
+    """Route structured JSON prompt to ILMU or Gemini with automatic cross-provider fallback."""
+    chosen = normalize_llm_provider(provider)
+    if chosen == "gemini":
+        res = _call_gemini_direct_json(
+            prompt,
+            tier=tier,
+            timeout_s=timeout_s,
+            max_output_tokens=max_output_tokens,
+            temperature=temperature,
+        )
+        if res is not None:
+            return res
+        return _call_ilmu_json(
+            prompt,
+            tier=tier,
+            timeout_s=timeout_s,
+            max_output_tokens=max_output_tokens,
+            temperature=temperature,
+        )
+
+    res = _call_ilmu_json(
+        prompt,
+        tier=tier,
+        timeout_s=timeout_s,
+        max_output_tokens=max_output_tokens,
+        temperature=temperature,
+    )
+    if res is not None:
+        return res
+    return _call_gemini_direct_json(
+        prompt,
+        tier=tier,
+        timeout_s=timeout_s,
+        max_output_tokens=max_output_tokens,
+        temperature=temperature,
+    )
 
 
 def extract_resume_text(
@@ -410,6 +577,7 @@ def generate_interview_plan(
     count: int = 3,
     focus: str = "mixed",
     avoid_questions: list[str] | None = None,
+    llm_provider: str | None = None,
 ) -> dict[str, Any]:
     """Generate tailored, non-repeating interview questions upfront (1 compact Gemini call)."""
     count = max(1, min(int(count), 5))
@@ -472,13 +640,15 @@ def generate_interview_plan(
         "- If the role is broad (e.g., electrical engineering, software engineering, business) and no notes specify a niche, keep questions open to any subfield rather than assuming one specialty (such as PCB layout or web microservices).\n"
         'Return JSON: {"questions": ["..."]}'
     )
-    parsed = _call_gemini_json(
-        prompt,
-        tier="fast",
-        timeout_s=10.0,
-        max_output_tokens=360,
-        temperature=0.72,
-    )
+    plan_kwargs: dict[str, Any] = {
+        "tier": "fast",
+        "timeout_s": 10.0,
+        "max_output_tokens": 360,
+        "temperature": 0.72,
+    }
+    if llm_provider is not None:
+        plan_kwargs["provider"] = llm_provider
+    parsed = _call_gemini_json(prompt, **plan_kwargs)
     if isinstance(parsed, dict) and isinstance(parsed.get("questions"), list):
         qs: list[str] = []
         seen_keys = set(avoid_keys)
@@ -797,6 +967,7 @@ def _fallback_evaluate_fast(
     session_mode: str = "adaptive",
     followup_index: int = 0,
     thread_history: list[dict[str, Any]] | None = None,
+    llm_provider: str | None = None,
 ) -> dict[str, Any]:
     words = re.findall(r"[a-zA-Z0-9']+", answer_text or "")
     wc = len(words)
@@ -1065,6 +1236,7 @@ def evaluate_answer_fast(
     session_mode: str = "adaptive",
     followup_index: int = 0,
     thread_history: list[dict[str, Any]] | None = None,
+    llm_provider: str | None = None,
 ) -> dict[str, Any]:
     """Return instant, quote-anchored feedback (content from the model, delivery from measurements) + follow-up."""
     mode = _normalize_session_mode(session_mode)
@@ -1126,7 +1298,10 @@ def evaluate_answer_fast(
         '"issues": [{"quote": "...", "problem": "...", "problem_points": ["..."], "solution_points": ["..."]}], '
         '"followup_question": "...", "spoken_response": "..."}'
     )
-    parsed = _call_gemini_json(prompt, tier="fast", timeout_s=9.0, max_output_tokens=620)
+    eval_kwargs: dict[str, Any] = {"tier": "fast", "timeout_s": 9.0, "max_output_tokens": 620}
+    if llm_provider is not None:
+        eval_kwargs["provider"] = llm_provider
+    parsed = _call_gemini_json(prompt, **eval_kwargs)
     content_issues = _clean_issues(
         parsed.get("issues") if isinstance(parsed, dict) else None,
         text,
@@ -1310,6 +1485,7 @@ def build_full_debrief(
     audio_summary: dict[str, Any] | None = None,
     video_review: dict[str, Any] | None = None,
     session_mode: str = "adaptive",
+    llm_provider: str | None = None,
 ) -> dict[str, Any]:
     """Post-interview debrief: quote-anchored problems per question and per follow-up, priorities, and rewrites."""
     mode = _normalize_session_mode(session_mode)
@@ -1372,7 +1548,10 @@ def build_full_debrief(
         '"what_was_missing": "1 sentence", "stronger_rewrite": "..."}]}]}'
     )
 
-    parsed = _call_gemini_json(prompt, tier="review", timeout_s=24.0, max_output_tokens=3400)
+    debrief_kwargs: dict[str, Any] = {"tier": "review", "timeout_s": 24.0, "max_output_tokens": 3400}
+    if llm_provider is not None:
+        debrief_kwargs["provider"] = llm_provider
+    parsed = _call_gemini_json(prompt, **debrief_kwargs)
     if isinstance(parsed, dict) and parsed.get("overall_impression"):
         pq_raw = parsed.get("per_question")
         merged_pq: list[dict[str, Any]] = []

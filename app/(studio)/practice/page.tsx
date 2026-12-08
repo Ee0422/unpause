@@ -44,6 +44,7 @@ import {
 type InterviewMode = "adaptive" | "free";
 type InterviewFocus = "mixed" | "technical" | "behavioral";
 type WhisperModelChoice = "base.en" | "small.en" | "tiny.en";
+type LlmProviderChoice = "ilmu" | "gemini";
 type TurnStage = "asking" | "answering" | "evaluating" | "feedback";
 type CueTiming = "natural" | "immediate";
 type PrepStep = "mic" | "plan" | "engine" | "voice" | "ready";
@@ -161,6 +162,7 @@ const SESSION_STORAGE_KEY = "unpause_session_id";
 const VOICE_STORAGE_KEY = "unpause_voice_id";
 const CUE_TIMING_STORAGE_KEY = "unpause_cue_timing";
 const WHISPER_STORAGE_KEY = "unpause_whisper_model";
+const LLM_PROVIDER_STORAGE_KEY = "unpause_llm_provider";
 
 const ROOM_STEPS: { phase: PracticePhase; label: string }[] = [
   { phase: "setup", label: "Set up" },
@@ -269,6 +271,11 @@ export default function PracticeRoom() {
   const [voicePresets, setVoicePresets] = useState<VoicePreset[]>(VOICE_PRESETS);
   const [voiceId, setVoiceId] = useState(DEFAULT_VOICE_ID);
   const [whisperModel, setWhisperModel] = useState<WhisperModelChoice>("base.en");
+  const [llmProvider, setLlmProvider] = useState<LlmProviderChoice>("ilmu");
+  const [availableProviders, setAvailableProviders] = useState<{ ilmu: boolean; gemini: boolean }>({
+    ilmu: false,
+    gemini: true,
+  });
   const [interviewerVoice, setInterviewerVoice] = useState(true);
   const [spokenDeliveryCues, setSpokenDeliveryCues] = useState(true);
   const [cueTiming, setCueTiming] = useState<CueTiming>("natural");
@@ -328,6 +335,7 @@ export default function PracticeRoom() {
   const phaseRef = useRef<PracticePhase>("setup");
   const sessionIdRef = useRef(sessionId);
   const voiceIdRef = useRef(voiceId);
+  const llmProviderRef = useRef<LlmProviderChoice>(llmProvider);
   const questionsRef = useRef<string[]>(questions);
   const micRef = useRef<BrowserMicStreamer | null>(null);
   const playerRef = useRef<UnifiedSpeechPlayer | null>(null);
@@ -339,6 +347,7 @@ export default function PracticeRoom() {
   phaseRef.current = phase;
   sessionIdRef.current = sessionId;
   voiceIdRef.current = voiceId;
+  llmProviderRef.current = llmProvider;
   questionsRef.current = questions;
   audioStateRef.current = audioState;
 
@@ -383,6 +392,24 @@ export default function PracticeRoom() {
       const h = await hRes.json();
       if (h?.ok) {
         setBridgeStatus("online");
+        if (h?.llm_providers && typeof h.llm_providers === "object") {
+          setAvailableProviders({
+            ilmu: Boolean(h.llm_providers.ilmu),
+            gemini: Boolean(h.llm_providers.gemini),
+          });
+        }
+        let hasSavedProvider = false;
+        try {
+          const savedProv = window.localStorage.getItem(LLM_PROVIDER_STORAGE_KEY);
+          hasSavedProvider = savedProv === "ilmu" || savedProv === "gemini";
+        } catch {}
+        if (
+          !hasSavedProvider &&
+          (h?.default_llm_provider === "ilmu" || h?.default_llm_provider === "gemini")
+        ) {
+          setLlmProvider(h.default_llm_provider);
+          llmProviderRef.current = h.default_llm_provider;
+        }
         const vRes = await fetch("/api/video-coach/voices", {
           cache: "no-store",
           headers: { "X-Session-Id": sid },
@@ -433,6 +460,11 @@ export default function PracticeRoom() {
       const savedWhisper = window.localStorage.getItem(WHISPER_STORAGE_KEY);
       if (savedWhisper === "base.en" || savedWhisper === "small.en" || savedWhisper === "tiny.en") {
         setWhisperModel(savedWhisper);
+      }
+      const savedProvider = window.localStorage.getItem(LLM_PROVIDER_STORAGE_KEY);
+      if (savedProvider === "ilmu" || savedProvider === "gemini") {
+        setLlmProvider(savedProvider);
+        llmProviderRef.current = savedProvider;
       }
     } catch {}
 
@@ -583,6 +615,14 @@ export default function PracticeRoom() {
     setWhisperModel(nextModel);
     try {
       window.localStorage.setItem(WHISPER_STORAGE_KEY, nextModel);
+    } catch {}
+  };
+
+  const handleLlmProviderChange = (nextProvider: LlmProviderChoice) => {
+    setLlmProvider(nextProvider);
+    llmProviderRef.current = nextProvider;
+    try {
+      window.localStorage.setItem(LLM_PROVIDER_STORAGE_KEY, nextProvider);
     } catch {}
   };
 
@@ -765,6 +805,7 @@ export default function PracticeRoom() {
             voice_id: voiceIdRef.current,
             focus,
             avoid_questions: getRecentAskedQuestions(),
+            llm_provider: llmProviderRef.current,
           }),
         });
         if (!mountedRef.current) {
@@ -819,6 +860,7 @@ export default function PracticeRoom() {
           key_terms: keyTerms,
           auto_calibrate_frames: 12,
           observing: true,
+          llm_provider: llmProviderRef.current,
         }),
       });
       if (!mountedRef.current) {
@@ -1889,6 +1931,35 @@ export default function PracticeRoom() {
                       Free practice
                     </button>
                   </div>
+                </div>
+
+                <div className="field" style={{ marginTop: 14 }}>
+                  <label>AI coach</label>
+                  <div className="ac-toggle-row">
+                    <button
+                      type="button"
+                      className={`vc-mode-pill${llmProvider === "ilmu" ? " active" : ""}`}
+                      onClick={() => handleLlmProviderChange("ilmu")}
+                    >
+                      ILMU (YTL AI)
+                    </button>
+                    <button
+                      type="button"
+                      className={`vc-mode-pill${llmProvider === "gemini" ? " active" : ""}`}
+                      onClick={() => handleLlmProviderChange("gemini")}
+                    >
+                      Gemini
+                    </button>
+                  </div>
+                  <p className="small-print" style={{ marginTop: 6 }}>
+                    {llmProvider === "ilmu"
+                      ? availableProviders.ilmu
+                        ? "YTL AI Labs ILMU · switches automatically if busy."
+                        : "Currently using Google Gemini."
+                      : availableProviders.ilmu
+                        ? "Google Gemini · switches automatically if busy."
+                        : "Google Gemini."}
+                  </p>
                 </div>
 
                 <div className="ac-setup-subrow" style={{ marginTop: 14 }}>

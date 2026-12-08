@@ -56,6 +56,9 @@ if __package__:
         extract_resume_text,
         generate_interview_plan,
         is_gemini_configured,
+        is_gemini_key_configured,
+        is_ilmu_configured,
+        normalize_llm_provider,
     )
     from .review import build_interviewer_review, summarize_first_impression  # noqa: E402
     from .signals import CalibratedSignalTracker  # noqa: E402
@@ -68,6 +71,9 @@ else:
         extract_resume_text,
         generate_interview_plan,
         is_gemini_configured,
+        is_gemini_key_configured,
+        is_ilmu_configured,
+        normalize_llm_provider,
     )
     from review import build_interviewer_review, summarize_first_impression  # noqa: E402
     from signals import CalibratedSignalTracker  # noqa: E402
@@ -275,6 +281,7 @@ class CoachSession:
         self._live_turn_audio_start_ms: int | None = None
         self.interviewer_voice = True
         self.voice_id = DEFAULT_VOICE_ID
+        self.llm_provider: str = normalize_llm_provider(None)
         self.calibrating = True
         self.observing = False
         self.t0 = time.time()
@@ -379,6 +386,11 @@ class CoachSession:
                 "audio_available": self.audio.is_available(mode="browser"),
                 "audio_running": self.audio.is_running,
                 "ai_ready": is_gemini_configured(),
+                "llm_providers": {
+                    "ilmu": is_ilmu_configured(),
+                    "gemini": is_gemini_key_configured(),
+                },
+                "default_llm_provider": "ilmu" if is_ilmu_configured() else "gemini",
                 "tts_ready": tts_status["ready"],
                 "tts_loading": tts_status["loading"],
                 "default_voice": tts_status["default_voice"],
@@ -473,6 +485,7 @@ class CoachSession:
         cue_timing: str = "natural",
         auto_calibrate_frames: int = 12,
         mode: str = "adaptive",
+        llm_provider: str | None = None,
     ) -> dict[str, Any]:
         self.audio.stop(export_transcript=False)
 
@@ -522,6 +535,8 @@ class CoachSession:
                 self.resume_text = str(resume_text)[:1800]
             self.interviewer_voice = bool(interviewer_voice)
             self.voice_id = str(tts or DEFAULT_VOICE_ID)
+            if llm_provider is not None:
+                self.llm_provider = normalize_llm_provider(llm_provider)
             self.turns = []
             self.active_turn = None
             self._live_turn_audio_start_ms = None
@@ -851,16 +866,21 @@ class CoachSession:
         voice_id: str = DEFAULT_VOICE_ID,
         focus: str = "mixed",
         avoid_questions: list[str] | None = None,
+        llm_provider: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             stored_resume = self.resume_text
             effective_voice = voice_id or self.voice_id or DEFAULT_VOICE_ID
+            if llm_provider is not None:
+                self.llm_provider = normalize_llm_provider(llm_provider)
+            effective_provider = self.llm_provider
         res = generate_interview_plan(
             role=role,
             resume_text=resume_text or stored_resume,
             count=count,
             focus=focus,
             avoid_questions=avoid_questions,
+            llm_provider=effective_provider,
         )
         if res.get("questions"):
             self.tts_engine.prewarm_texts(list(res["questions"]), voice_id=effective_voice)
@@ -1006,6 +1026,7 @@ class CoachSession:
         fu_idx = max(0, int(followup_index or 0)) if followup_flag else 0
         with self._lock:
             session_mode = self.session_mode
+            llm_provider = self.llm_provider
             thread_history = (
                 self._build_thread_history(t_idx, before_followup_index=fu_idx)
                 if followup_flag
@@ -1021,6 +1042,7 @@ class CoachSession:
             session_mode=session_mode,
             followup_index=fu_idx,
             thread_history=thread_history,
+            llm_provider=llm_provider,
         )
 
         with self._lock:
@@ -1207,6 +1229,7 @@ class CoachSession:
             coach_nudges = list(self.coach.nudges)
             turns_snapshot = list(self.turns)
             resume_snapshot = self.resume_text
+            llm_provider_snapshot = self.llm_provider
             self.active = False
             self.audio_active = False
             self._suppress_frame_autostart = True
@@ -1223,6 +1246,7 @@ class CoachSession:
                 voice_states=voice_states,
                 duration_ms=duration_ms,
                 use_llm=True,
+                llm_provider=llm_provider_snapshot,
             )
             with open(os.path.join(session_out_abs, "video_features.json"), "w", encoding="utf-8") as f:
                 json.dump(pipeline_events or tracker_events, f, indent=2, ensure_ascii=False, default=_json_default)
@@ -1297,6 +1321,7 @@ class CoachSession:
                     audio_summary=audio_res,
                     video_review=review,
                     session_mode=session_mode_snapshot,
+                    llm_provider=llm_provider_snapshot,
                 )
                 with open(os.path.join(session_out_abs, "interview_debrief.json"), "w", encoding="utf-8") as f:
                     json.dump(debrief, f, indent=2, ensure_ascii=False, default=_json_default)
@@ -1400,6 +1425,11 @@ class SessionManager:
             "audio_available": AudioSessionRunner().is_available(mode="browser"),
             "audio_running": False,
             "ai_ready": is_gemini_configured(),
+            "llm_providers": {
+                "ilmu": is_ilmu_configured(),
+                "gemini": is_gemini_key_configured(),
+            },
+            "default_llm_provider": "ilmu" if is_ilmu_configured() else "gemini",
             "tts_ready": tts_status["ready"],
             "tts_loading": tts_status["loading"],
             "default_voice": tts_status["default_voice"],
@@ -1742,6 +1772,7 @@ def create_app(
             cue_timing=body.get("cue_timing", "natural"),
             auto_calibrate_frames=body.get("auto_calibrate_frames", 12),
             mode=body.get("mode", "adaptive"),
+            llm_provider=body.get("llm_provider"),
         )
         return _json_response(res)
 
@@ -1769,6 +1800,7 @@ def create_app(
             voice_id=body.get("voice_id", DEFAULT_VOICE_ID),
             focus=body.get("focus", "mixed"),
             avoid_questions=avoid,
+            llm_provider=body.get("llm_provider"),
         )
         return _json_response(res)
 
