@@ -41,8 +41,8 @@ REVIEW_MODEL_PREFERENCE = (
 DEPRECATED_MODELS = {"gemini-2.5-flash"}
 
 ILMU_DEFAULT_BASE_URL = "https://api.ilmu.ai/v1"
-PREFERRED_ILMU_FAST_MODELS = ("ilmu-mini-v3.3", "ilmu-v3.1")
-PREFERRED_ILMU_REVIEW_MODELS = ("ilmu-v3.1", "ilmu-mini-v3.3")
+PREFERRED_ILMU_FAST_MODELS = ("ilmu-glm-5.3-flash", "ilmu-mini-v3.3")
+PREFERRED_ILMU_REVIEW_MODELS = ("ilmu-glm-5.3-flash", "ilmu-mini-v3.3")
 
 FREE_PRACTICE_MAX_FOLLOWUPS = 6
 ADAPTIVE_MAX_FOLLOWUPS = 1
@@ -231,13 +231,26 @@ def _call_ilmu_json(
 
     base_url = _get_ilmu_base_url()
     url = f"{base_url}/chat/completions"
-    effective_timeout = min(float(timeout_s), 7.0 if tier == "fast" else 14.0)
+    effective_timeout = 11.0 if tier == "fast" else min(float(timeout_s), 22.0)
+    ilmu_system = (
+        "Return valid JSON only. "
+        "When generating interview questions, write ONE single conversational sentence per question "
+        "(12-18 words max — never split into two sentences or tack on a second question). "
+        "When writing coaching feedback or debriefs, address the speaker directly in second person "
+        "('You ...', never 'They' or 'The candidate'), and never write generic checklist bullets "
+        "('You didn't explain X / You didn't describe Y') that just repeat the question — "
+        "diagnose what they actually did (e.g., echoed the question, dismissed it, made an unrealistic claim, "
+        "stayed vague, or gave an opinion instead of a real story)."
+    )
 
     for model in _select_ilmu_models(tier)[:2]:
         body = json.dumps(
             {
                 "model": model,
-                "messages": [{"role": "user", "content": prompt}],
+                "messages": [
+                    {"role": "system", "content": ilmu_system},
+                    {"role": "user", "content": prompt},
+                ],
                 "temperature": float(temperature),
                 "max_tokens": int(max_output_tokens),
                 "response_format": {"type": "json_object"},

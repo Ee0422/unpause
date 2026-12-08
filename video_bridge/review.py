@@ -465,7 +465,9 @@ def _maybe_polish_with_llm(
         '"improvements": [{"title": "...", "interviewer_note": "...", "next_move": "..."}]}'
     )
 
-    def _call_openai_compat(key: str, model: str, base_url: str) -> dict[str, Any] | None:
+    def _call_openai_compat(
+        key: str, model: str, base_url: str, *, timeout_s: float = 6
+    ) -> dict[str, Any] | None:
         body = json.dumps(
             {
                 "model": model,
@@ -483,7 +485,7 @@ def _maybe_polish_with_llm(
             headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=6) as resp:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
         out = json.loads(_strip_json_fences(payload["choices"][0]["message"]["content"]))
         return out if isinstance(out, dict) else None
@@ -534,7 +536,7 @@ def _maybe_polish_with_llm(
         chosen = str(llm_provider or "").strip().lower()
         if chosen not in ("gemini", "ilmu"):
             chosen = "ilmu" if ilmu_key else "gemini"
-        ilmu_model = (os.getenv("ILMU_FAST_MODEL") or os.getenv("ILMU_MODEL") or "ilmu-mini-v3.3").strip()
+        ilmu_model = (os.getenv("ILMU_FAST_MODEL") or os.getenv("ILMU_MODEL") or "ilmu-glm-5.3-flash").strip()
         ilmu_base = (os.getenv("ILMU_BASE_URL") or "https://api.ilmu.ai/v1").strip()
         gemini_model = (
             os.getenv("LLM_MODEL")
@@ -546,7 +548,7 @@ def _maybe_polish_with_llm(
         for prov in order:
             try:
                 if prov == "ilmu" and ilmu_key:
-                    parsed = _call_openai_compat(ilmu_key, ilmu_model, ilmu_base)
+                    parsed = _call_openai_compat(ilmu_key, ilmu_model, ilmu_base, timeout_s=8)
                 elif prov == "gemini" and gemini_key:
                     parsed = _call_gemini_review(gemini_key, gemini_model)
                 if isinstance(parsed, dict):
