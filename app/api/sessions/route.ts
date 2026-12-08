@@ -40,6 +40,12 @@ function isMissingSchemaError(
   if (!err) return false;
   if (err.code === "PGRST205" || err.code === "42P01") return true;
   const msg = (err.message ?? "").toLowerCase();
+  if (
+    err.code === "42501" &&
+    (msg.includes("permission denied for table") || msg.includes("permission denied for schema"))
+  ) {
+    return true;
+  }
   return msg.includes("could not find the table") || msg.includes("does not exist");
 }
 
